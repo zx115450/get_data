@@ -7,7 +7,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+from utils.runtime_paths import user_root
+
+ROOT = user_root()
 PROBLEMS_DIR = ROOT / "problems"
 JOBS_DIR = ROOT / "jobs"
 # GUI 草稿会话：放 .cache，避免污染项目根目录
@@ -120,6 +122,7 @@ def empty_workspace() -> dict[str, Any]:
         "output_desc": "",
         "special_judge": False,
         "builtin_checker": "无",
+        "gen_user_hint": "",  # 用户提示词：造数据时需要额外注意什么
         "last_job_id": "",
         "range_plan": None,
         "updated_at": "",
@@ -143,6 +146,7 @@ def save_problem_texts_to_dir(
     title: str = "",
     last_job_id: str = "",
     range_plan: dict | None = None,
+    gen_user_hint: str = "",
     problem_id: str = "",
     extra_meta: dict | None = None,
 ) -> dict[str, Any]:
@@ -155,6 +159,7 @@ def save_problem_texts_to_dir(
         "lang": (lang or "cpp").strip().lower() or "cpp",
         "problem_type": problem_type or "",
         "last_job_id": last_job_id or "",
+        "gen_user_hint": gen_user_hint or "",
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
     if extra_meta:
@@ -230,6 +235,7 @@ def load_workspace_from_dir(src: Path, *, source: str = "") -> dict[str, Any] | 
         "output_desc": output_desc,
         "special_judge": bool(meta.get("special_judge", False)),
         "builtin_checker": str(meta.get("builtin_checker") or "无") or "无",
+        "gen_user_hint": str(meta.get("gen_user_hint") or ""),
         "last_job_id": str(meta.get("last_job_id") or (src.name if source == "job" else "")),
         "range_plan": range_plan,
         "updated_at": str(meta.get("updated_at") or ""),
@@ -259,6 +265,7 @@ def save_to_job(
         title=workspace.get("title") or "",
         last_job_id=job_id,
         range_plan=workspace.get("range_plan"),
+        gen_user_hint=workspace.get("gen_user_hint") or "",
         problem_id=str(workspace.get("id") or ""),
         extra_meta={
             "special_judge": bool(workspace.get("special_judge")),
@@ -319,6 +326,7 @@ def upsert_problem(
         title=ttl,
         last_job_id=str(workspace.get("last_job_id") or ""),
         range_plan=workspace.get("range_plan"),
+        gen_user_hint=workspace.get("gen_user_hint") or "",
         problem_id=pid,
         extra_meta={
             "special_judge": bool(workspace.get("special_judge")),

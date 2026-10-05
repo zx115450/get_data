@@ -21,22 +21,19 @@ int main(int argc, char *argv[]) {
     // inf.readEoln();
     // inf.readEof();
 
-    // ---- TODO: 读取 ouf 中的序列 ----
-    // 示例：
-    // vector<long long> b(n);
-    // for (int i = 0; i < n; ++i) {
-    //     b[i] = ouf.readLong();
-    //     if (i + 1 < n) ouf.readSpace();
-    // }
-    // ouf.readEoln();
-    // ouf.readEof();
+    // ---- TODO: 读取 ouf 中的序列（长度按题意，必须读满）----
+    // 禁止 ouf.readInt / readLong / readDouble / readEoln / readSpace / readEof。
+    // 每个数：if (ouf.seekEof()) quitf(_wa, "missing token");
+    //         string s = ouf.readToken();
+    //         long long v; try { v = stoll(s); } catch (...) { quitf(_wa, "bad token"); }
+    // 所需字段读完后：while (!ouf.seekEof()) ouf.readToken();
 
     // ---- TODO: 检查序列合法性 ----
     // 1. 长度是否等于 n
     // 2. 元素范围是否符合题意
     // 3. 题意要求的性质：单调性、相邻差、与输入序列的关系、某种不变量等
     // 满足则 quitf(_ok, ...)，否则 quitf(_wa, ...)
-    // 格式错误用 quitf(_pe, "...");
+    // 答案规则合法 quitf(_ok)（AC），不合法 quitf(_wa)（WA）。禁止 _pe / 格式检查。
 
     // 默认占位：未替换 TODO 时必须失败，避免不读 ouf 就 _ok 触发 dirt/PE。
     quitf(_fail, "TODO: replace template placeholder");

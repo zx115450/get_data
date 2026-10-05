@@ -1,6 +1,8 @@
 """Prompt assembly (build_* APIs)."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 from .core import (
     BASE_GEN_RULES_CORE,
     BASE_VAL_RULES,
@@ -10,6 +12,7 @@ from .core import (
     PERF,
     RANGE_CONTRACT,
     RANGE_ONLY_CORE,
+    RND_NEXT_API_CARD,
     RULES,
     SCALE,
     TOOLS_FULL,
@@ -22,14 +25,13 @@ from .stages import (
     CHECKER_PLANNER_PROMPT,
     CODER_PROMPT,
     CODER_REWRITE_PROMPT,
+    _CODER_ESSENTIALS,
     FIXER_CORE,
     FIXER_RULES,
     FIXER_TOOLS,
     FIXER_WORKFLOW,
     GEN_FIXER_CORE,
-    GEN_FIXER_RULES,
     GEN_FIXER_TOOLS,
-    GEN_FIXER_WORKFLOW,
     PLANNER_PROMPT,
     REVIEWER_CORE,
     REVIEWER_RULES,
@@ -37,9 +39,9 @@ from .stages import (
     REVIEWER_WORKFLOW,
     SPECIAL_CODER_PROMPT,
     SPECIAL_FIXER_PROMPT,
+    select_repair_gates,
     _GEN_API_GATE,
     _GEN_INCLUDE_PAIR,
-    _VALIDATOR_GATE,
 )
 from .types import _TYPE_MODULES
 
@@ -49,6 +51,12 @@ def _normalize_problem_types(problem_type: str | list[str] | None) -> list[str]:
     from knowledge.few_shots import normalize_problem_types
 
     return normalize_problem_types(problem_type)
+
+
+def _problem_type_key(problem_type: str | list[str] | None) -> tuple[str, ...]:
+    """把 problem_type 归一化成可 hash 的 tuple，供 lru_cache 用。"""
+    types = _normalize_problem_types(problem_type)
+    return tuple(types)
 
 
 _PERF_TYPES = frozenset({
@@ -134,6 +142,11 @@ def build_full_prompt(
 
 def build_range_prompt() -> str:
     """返回 range 规划阶段的短 System Prompt（保持与 range_agent 对齐）。"""
+    return _range_prompt_cached()
+
+
+@lru_cache(maxsize=1)
+def _range_prompt_cached() -> str:
     from knowledge.few_shots import PROBLEM_TYPE_RANGE_HINT
 
     return "\n\n".join([
@@ -157,6 +170,11 @@ def build_planner_prompt() -> str:
     始终附带 SCALE + MULTI_TEST + PERF：小中大全组合、gen 5s 硬时限、以及 std 有效状态预算 K。
     附带 RND_NEXT_API_CARD：避免第 5 节写出 rnd.next(lo,hi,decimals) 等伪 API。
     """
+    return _planner_prompt_cached()
+
+
+@lru_cache(maxsize=1)
+def _planner_prompt_cached() -> str:
     from .core import RND_NEXT_API_CARD
 
     return "\n\n".join([PLANNER_PROMPT, RND_NEXT_API_CARD, SCALE, MULTI_TEST, PERF])
@@ -179,20 +197,30 @@ def _with_type_modules(base_parts: list[str], problem_type: str | list[str] | No
 
 
 def build_coder_prompt(problem_type: str | list[str] | None = None) -> str:
-    """返回 Coder 阶段（硬自检）的 System Prompt。
+    """返回 Coder 阶段的 System Prompt。
 
-    不注入 BASE_GEN_API_MANUAL：CODER_PROMPT 已含 _GEN_API_GATE，另附 TYPE_*。
+    门禁、性能硬点和题型说明各保留一份：CODER_PROMPT 已含样板与 validator 门禁，
+    不再另贴 PERF / BASE_GEN_RULES_CORE / BASE_VAL_RULES。
     """
+    return _coder_prompt_cached(_problem_type_key(problem_type))
+
+
+@lru_cache(maxsize=32)
+def _coder_prompt_cached(key: tuple[str, ...]) -> str:
+    problem_type = list(key) if key else None
     return _with_type_modules(
-        [WRITE_CONTENT_GATE, CODER_PROMPT, PERF, BASE_GEN_RULES_CORE, BASE_VAL_RULES],
+        [WRITE_CONTENT_GATE, CODER_PROMPT, RND_NEXT_API_CARD, _CODER_ESSENTIALS],
         problem_type,
     )
 
 
-def build_coder_rewrite_prompt(problem_type: str | list[str] | None = None) -> str:
-    """返回 Coder Rewrite（骨架重写）阶段的 System Prompt。"""
+def build_coder_rewrite_prompt(
+    problem_type: str | list[str] | None = None,
+    failure_text: str = "",
+) -> str:
+    """骨架重写：样板加本次失败对应的门禁，不再贴整份手册。"""
     return _with_type_modules(
-        [WRITE_CONTENT_GATE, CODER_REWRITE_PROMPT, PERF, BASE_GEN_RULES_CORE, BASE_VAL_RULES],
+        [WRITE_CONTENT_GATE, CODER_REWRITE_PROMPT, select_repair_gates(failure_text)],
         problem_type,
     )
 
@@ -201,15 +229,13 @@ def build_checker_planner_prompt() -> str:
     return CHECKER_PLANNER_PROMPT
 
 
+@lru_cache(maxsize=1)
 def build_checker_coder_prompt() -> str:
     """返回 Checker Coder 阶段（带工具）的 System Prompt。"""
     return CHECKER_CODER_PROMPT
 
 
-def build_checker_prompt() -> str:
-    """兼容旧名：等同 Checker Coder System Prompt。"""
-    return build_checker_coder_prompt()
-
+@lru_cache(maxsize=1)
 def build_reviewer_prompt() -> str:
     """返回 Reviewer Agent 的 System Prompt。"""
     return "\n\n".join([
@@ -219,6 +245,7 @@ def build_reviewer_prompt() -> str:
         REVIEWER_RULES,
     ])
 
+@lru_cache(maxsize=1)
 def build_fixer_prompt() -> str:
     """返回 Fixer Agent 的 System Prompt。"""
     return "\n\n".join([
@@ -228,29 +255,30 @@ def build_fixer_prompt() -> str:
         FIXER_RULES,
     ])
 
-def build_gen_fixer_prompt(problem_type: str | list[str] | None = None) -> str:
-    """返回阶段 2（Gen Agent 自检失败后）Fixer Agent 的 System Prompt。
+def build_gen_fixer_prompt(
+    problem_type: str | list[str] | None = None,
+    failure_text: str = "",
+) -> str:
+    """自检失败后的修复提示：只附与 failure_text 相关的门禁。
 
-    已含 _GEN_API_GATE + TYPE_*，只附 BASE_GEN_RULES_CORE，避免与手册重复。
+    problem_type 保留调用签名，修复轮不再把整份题型手册贴进来。
     """
-    return _with_type_modules(
-        [
-            WRITE_CONTENT_GATE,
-            GEN_FIXER_CORE,
-            _GEN_INCLUDE_PAIR,
-            _GEN_API_GATE,
-            _VALIDATOR_GATE,
-            GEN_FIXER_TOOLS,
-            GEN_FIXER_WORKFLOW,
-            GEN_FIXER_RULES,
-            BASE_GEN_RULES_CORE,
-        ],
-        problem_type,
-    )
+    del problem_type
+    return "\n\n".join([
+        GEN_FIXER_CORE,
+        GEN_FIXER_TOOLS,
+        select_repair_gates(failure_text),
+    ])
 
 
 def build_special_coder_prompt(problem_type: str | list[str] | None = None) -> str:
     """返回 SpecialCoder 阶段的 System Prompt。"""
+    return _special_coder_prompt_cached(_problem_type_key(problem_type))
+
+
+@lru_cache(maxsize=32)
+def _special_coder_prompt_cached(key: tuple[str, ...]) -> str:
+    problem_type = list(key) if key else None
     return _with_type_modules(
         [SPECIAL_CODER_PROMPT, BASE_GEN_RULES_CORE],
         problem_type,
@@ -259,6 +287,12 @@ def build_special_coder_prompt(problem_type: str | list[str] | None = None) -> s
 
 def build_special_fixer_prompt(problem_type: str | list[str] | None = None) -> str:
     """返回 Special Fixer 阶段的 System Prompt。"""
+    return _special_fixer_prompt_cached(_problem_type_key(problem_type))
+
+
+@lru_cache(maxsize=32)
+def _special_fixer_prompt_cached(key: tuple[str, ...]) -> str:
+    problem_type = list(key) if key else None
     return _with_type_modules(
         [SPECIAL_FIXER_PROMPT, _GEN_INCLUDE_PAIR, _GEN_API_GATE, BASE_GEN_RULES_CORE],
         problem_type,

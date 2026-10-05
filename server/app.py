@@ -89,6 +89,7 @@ class RangeProposeRequest(BaseModel):
     problem_type: str | list[str] = ""
     std_code: str = ""
     lang: str = "cpp"
+    gen_user_hint: str = ""  # 用户提示词：造数据时需要额外注意什么
     special_samples_desc: str = ""  # 特殊样例描述；非空时单独生成 special_samples_count 个特殊样例
     special_samples_count: int = 1   # 特殊样例数量，默认 1
     auto_discover_special: bool = False  # 无用户提示时仍从标程/题面自动挖特殊方案
@@ -110,6 +111,7 @@ class JobRequest(BaseModel):
     range_json: Optional[dict[str, Any]] = None  # 若提供则跳过 Agent 写 range
     special_judge: bool = False  # 是否生成 special judge / checker.zip
     builtin_checker: str = ""  # 可选 lcmp/wcmp/rcmp4/rcmp6/rcmp9/yesno
+    gen_user_hint: str = ""  # 用户提示词：造数据时需要额外注意什么
     special_samples_desc: str = ""  # 特殊样例描述；非空时单独生成 special_samples_count 个特殊样例
     special_samples_count: int = 1   # 特殊样例数量，默认 1
     auto_discover_special: bool = False  # 无用户提示时仍从标程/题面自动挖特殊方案
@@ -189,6 +191,7 @@ def propose_range(req: RangeProposeRequest):
             req.problem_type,
             req.std_code,
             req.lang,
+            gen_user_hint=req.gen_user_hint,
             special_samples_desc=req.special_samples_desc,
             special_samples_count=req.special_samples_count,
             auto_discover_special=bool(req.auto_discover_special),
@@ -236,6 +239,7 @@ def submit(req: JobRequest):
                 builtin_checker=bc,
                 resume_context=req.resume_context,
                 skip_resume=req.skip_resume,
+                gen_user_hint=req.gen_user_hint,
                 special_samples_desc=req.special_samples_desc,
                 special_samples_count=req.special_samples_count,
                 auto_discover_special=bool(req.auto_discover_special),
@@ -573,7 +577,9 @@ def api_merge_corpus(req: CorpusMergeRequest):
             path = Path(req.path.strip())
             if not path.is_absolute():
                 # 相对路径限制在项目 data/ 下，避免任意读盘
-                root = Path(__file__).resolve().parent.parent
+                from utils.runtime_paths import bundle_root
+
+                root = bundle_root()
                 path = (root / "data" / path.name).resolve()
                 if path.parent != (root / "data").resolve():
                     raise HTTPException(400, "只允许合并 data/ 目录下的 JSON")

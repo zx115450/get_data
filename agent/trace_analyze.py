@@ -158,7 +158,9 @@ def analyze_traces(
     project_root: Path | str | None = None,
 ) -> TraceReport:
     """扫描并汇总。默认看项目下 jobs/ 与 gui/jobs/。"""
-    root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
+    from utils.runtime_paths import user_root
+
+    root = Path(project_root) if project_root else user_root()
     if roots is None:
         roots = [root / "jobs", root / "gui" / "jobs"]
     paths = iter_trace_files(Path(r) for r in roots)

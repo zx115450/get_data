@@ -23,6 +23,8 @@ from runners.snapshot import (
 )
 from knowledge.struct_hints import scan_structural_hints, scan_structural_titles
 from server.text_agent import simplify_text
+from server.hint_analyzer import analyze_gen_user_hint
+from server.special_discover import selected_schemes
 from utils.markup import to_plain_for_llm
 from pipeline.gen_data import (
     DEFAULT_REGULAR_COUNT,
@@ -122,6 +124,7 @@ def _run_range_only_agent(
     std_code: str,
     eff_type: str,
     on_event,
+    gen_user_hint: str = "",
     special_samples_desc: str = "",
     special_samples_count: int = 1,
     auto_discover_special: bool = False,
@@ -200,6 +203,14 @@ def _run_range_only_agent(
         auto_discover_special=auto_discover_special,
     )
 
+    gen_hint_block = ""
+    if (gen_user_hint or "").strip():
+        gen_hint_block = (
+            "\n\n【用户提示词 · 造数据注意事项】\n"
+            f"{gen_user_hint.strip()}\n"
+            "以上为用户对数据生成/范围规划的额外要求，写 range.json 时请务必遵守。\n"
+        )
+
     if existing is not None:
         action_line = (
             "若判定已有 range 合理：禁止 write_range，直接 finish；"
@@ -224,6 +235,7 @@ def _run_range_only_agent(
         f"{pre_titles_block}"
         f"{struct_hint_block}"
         f"{special_block}"
+        f"{gen_hint_block}"
         f"\ncount 由你根据覆盖需求自定（常规样例数），不得小于 {MIN_REGULAR_COUNT}；"
         f"统一规则 count ≥ max(15, 3^k)（k=小中大轴数；三维即 ≥27，不要写建议≥30）；"
         f"若上方有【特殊样例描述】，count 仍只写常规数（特殊组由后续方案叠加）。"
@@ -431,6 +443,7 @@ def prepare_prompts(
     resume_failure_block: str,
     job_dir: Path,
     job: job_store.Job,
+    gen_user_hint: str = "",
     special_samples_desc: str = "",
     special_samples_count: int = 1,
     auto_discover_special: bool = False,
@@ -536,6 +549,14 @@ def prepare_prompts(
         f"{special_block}"
     )
 
+    gen_hint_block = ""
+    if (gen_user_hint or "").strip():
+        gen_hint_block = (
+            "\n\n【用户提示词 · 造数据注意事项】\n"
+            f"{gen_user_hint.strip()}\n"
+            "以上为用户对数据生成的额外要求，写 gen.cpp / validator.cpp 与 range.json 时请务必遵守。\n"
+        )
+
     task = (
         f"请为下面的算法题生成测试数据。\n\n"
         f"【题面】（已自动简化为纯文本）\n{stmt_plain}\n\n"
@@ -544,15 +565,14 @@ def prepare_prompts(
         f"{original_ref_block}"
         f"{std_block}"
         f"{range_block}"
+        f"{gen_hint_block}"
         f"{struct_hint_block}"
         f"{resume_failure_block}"
     )
     return stmt_plain, task, preset, output_plain, std_for_prompt
 
 
-# Planner 篇幅：目标 ~1400；超过软上限则压缩补写一次（含复杂度预算节）
-PLAN_TARGET_CHARS = 1400
-PLAN_SOFT_MAX_CHARS = 4000
+# 计划篇幅：每节行数上限见 agent.prompts.stages.GEN_PLAN_SECTION_LINE_CAPS
 
 
 def _truncate_for_ref(text: str, head: int, tail: int, label: str) -> str:
@@ -577,6 +597,7 @@ def _build_planner_task(
     std_block: str,
     range_json: dict,
     eff_type: str | list[str],
+    gen_user_hint: str = "",
     special_samples_desc: str = "",
     special_samples_count: int = 1,
     few_shot_block: str = "",
@@ -593,32 +614,27 @@ def _build_planner_task(
             "count 已包含这些组；edge_cases 不要写 special_samples；"
             "本 plan 只规划 gen.cpp / validator.cpp，不要规划 gen_special.cpp。"
         )
+    gen_hint_block = ""
+    if (gen_user_hint or "").strip():
+        gen_hint_block = (
+            "\n\n【用户提示词 · 造数据注意事项】\n"
+            f"{gen_user_hint.strip()}\n"
+            "以上为用户对数据生成的额外要求，写计划时请务必遵守。\n"
+        )
     output_block = ""
     if (output_plain or "").strip():
-        output_block = (
-            "\n【输出描述 · 仅供理解题意 / 估标程瓶颈】\n"
-            "注意：以下是【标程】的输出格式，不是 gen 的输出格式。"
-            "gen 只生成测例输入；禁止把下列答案格式/文案写进 gen 的 cout 步骤。\n"
-            f"{output_plain.strip()}\n"
-        )
+        output_block = f"\n【输出描述】\n{output_plain.strip()}\n"
     user_prompt = (
-        "请为下面的算法题写一份可执行的 gen.cpp / validator.cpp 生成计划"
-        f"（目标约 {PLAN_TARGET_CHARS} 字，勿超过 {PLAN_SOFT_MAX_CHARS} 字）。\n"
-        "Coder 将严格按 plan 实现，请把策略写死（第 5/6 节必须可照做；第 8 节只用固定 4 行模板）。\n"
-        "【提醒】gen stdout = 输入；标程 cout = 答案；二者不要写混。\n\n"
+        "请按系统提示，为下面的材料写 gen.cpp / validator.cpp 生成计划。\n\n"
         f"【题面】\n{stmt_plain}\n\n"
         f"【数据范围】\n{range_plain}\n"
         f"{output_block}"
         f"{std_block}"
         f"\n【range.json】\n```json\n{json.dumps(range_json, ensure_ascii=False, indent=2)}```\n"
         f"{special_note}"
+        f"{gen_hint_block}"
         f"{few_shot_block}"
         f"\n题型: {', '.join(eff_type) if isinstance(eff_type, list) else (eff_type or '')}\n"
-        "\n要求：第 2 节仅 1 行 constraints/opt；edge_cases 每个一行（打满上界则同行写 ≤K复用）；"
-        "第 6 节 ensuref 清单或 read*+skipBlanks+readEof（strict=false，不验格式）；"
-        "第 7 节只写 O(...)+瓶颈一句+K=整数（禁止逐 edge 展开）；"
-        "第 8 节固定 4 行模板（禁止展开 edge / 禁止贴 opt 代码）；"
-        "第 1 节输入格式只以标程为准；few-shot 只借通用骨架，禁止借范例输入字段形状。\n"
     )
     return prompts.build_planner_prompt(), user_prompt
 
@@ -699,8 +715,10 @@ def _plan_looks_complete(plan_text: str) -> bool:
     )
 
 
-def _plan_too_long(plan_text: str) -> bool:
-    return bool(plan_text) and len(plan_text) > PLAN_SOFT_MAX_CHARS
+def _plan_sections_over_cap(plan_text: str) -> list[int]:
+    from agent.prompts.stages import GEN_PLAN_SECTION_LINE_CAPS, sections_over_line_cap
+
+    return sections_over_line_cap(plan_text, GEN_PLAN_SECTION_LINE_CAPS)
 
 
 def _build_coder_task(
@@ -711,16 +729,12 @@ def _build_coder_task(
     range_json: dict,
     eff_type: str | list[str],
     resume_failure_block: str,
+    gen_user_hint: str = "",
     special_samples_desc: str = "",
     special_samples_count: int = 1,
+    plan_text: str = "",
 ) -> str:
-    """构造 Coder Agent 的精简 task：以 gen_plan.md + range.json 为主，题面/标程仅作冲突对照。"""
-    special_note = ""
-    if (special_samples_desc or "").strip():
-        special_note = (
-            f"\n注意：特殊样例（{special_samples_count} 组）由后续 SpecialCoder 编写 gen_special.cpp；"
-            "本阶段不要写 gen_special，也不要在 gen.cpp 实现 special_samples。\n"
-        )
+    """构造 Coder 的用户消息：计划、题面、标程、失败日志。规则在系统提示里。"""
     stmt_ref = _truncate_for_ref(stmt_plain, 450, 250, "题面")
     range_ref = _truncate_for_ref(range_plain, 300, 150, "范围描述")
     std_ref = _truncate_for_ref(std_for_prompt, 500, 400, "标程")
@@ -729,107 +743,44 @@ def _build_coder_task(
         output_ref = output_ref[:400] + "\n...（输出描述已截断）..."
 
     type_label = ", ".join(eff_type) if isinstance(eff_type, list) else (eff_type or "")
-    conflict_parts = [f"【冲突对照摘要 · 题型 {type_label}】仅当与 gen_plan 冲突或格式不明时参考；禁止据此改策略。"]
+    parts = ["请按系统提示，把计划实现为 gen.cpp 与 validator.cpp。\n"]
+    if type_label:
+        parts.append(f"题型: {type_label}\n")
+    if (resume_failure_block or "").strip():
+        block = resume_failure_block
+        if not block.endswith("\n"):
+            block += "\n"
+        parts.append(block)
+    if (gen_user_hint or "").strip():
+        parts.append(
+            "【用户提示词 · 造数据注意事项】\n"
+            + gen_user_hint.strip()
+            + "\n以上为用户对数据生成的额外要求，编码时请务必遵守。\n"
+        )
+    if (plan_text or "").strip():
+        parts.append("【计划】\n" + plan_text.strip() + "\n")
     if stmt_ref:
-        conflict_parts.append(f"\n【题面摘要】\n{stmt_ref}")
+        parts.append("【题面】\n" + stmt_ref)
     if range_ref:
-        conflict_parts.append(f"\n【数据范围摘要】\n{range_ref}")
+        parts.append("\n【数据范围】\n" + range_ref)
     if output_ref:
-        conflict_parts.append(
-            "\n【输出描述摘要 · 标程输出格式，非 gen 输出】\n"
-            f"{output_ref}"
-        )
-    if std_ref:
-        conflict_parts.append(
-            f"\n【标程摘要（读入格式对照）】\n```\n{std_ref}\n```"
-        )
-    conflict_block = "\n".join(conflict_parts)
-
-    from knowledge.few_shots import normalize_problem_types
-    types = set(normalize_problem_types(eff_type))
-    if types & {"tree", "weighted_tree", "graph", "weighted_graph"}:
-        skeleton = (
-            "\n【最短可编骨架 · 树/图 · 必遵守】\n"
-            '#include "generator.h"\n'
-            "using namespace std;\n"
-            "using namespace generator::all;\n"
-            "int main(int argc, char* argv[]) {\n"
-            "  registerGen(argc, argv, 1);\n"
-            '  int seed = opt<int>("seed", 0);\n'
-            '  string type = opt<string>("type", "random");  // 禁止 opt<int>("type")\n'
-            '  int index = opt<int>("index", 0), count = opt<int>("count", 30);\n'
-            "  // 再 opt 全部 constraints\n"
-            "  // 无边权或多字段边（如 u v a b）：\n"
-            "  //   unweight::Tree t(n); t.gen();\n"
-            "  //   for (auto &e : t.edges()) { /* u v + 本题边字段；"
-            "权用 rnd.next(1, 1000000000) */ }\n"
-            "  // 单边权：edge_weight::Tree<int> + set_edges_weight_function；"
-            "禁止 weight:: / set_weight_limit / 1e9\n"
-            '  if (type == "random") { /* ... */ }\n'
-            '  else if (type == "edge_xxx") { /* 与 range 同名 */ }\n'
-            "  return 0;  // 禁止在源码写 finish(...); finish 是 Agent 工具\n"
-            "}\n"
-        )
-    else:
-        # 非树图题也强制带 main，避免模型照抄「无 main」样板片段导致全局 registerGen
-        skeleton = (
-            "\n【最短可编骨架 · 必遵守】\n"
-            '#include "testlib.h"\n'
-            "using namespace std;\n"
-            "int main(int argc, char* argv[]) {\n"
-            "  registerGen(argc, argv, 1);\n"
-            '  int seed = opt<int>("seed", 0);\n'
-            '  string type = opt<string>("type", "random");  // 禁止 opt<int>("type")\n'
-            '  int index = opt<int>("index", 0), count = opt<int>("count", 27);\n'
-            "  // 再 opt 全部 constraints（名与 range.json 一致）\n"
-            '  if (type == "random") { /* 按 plan 第 4 节分层构造并打印【输入】 */ }\n'
-            '  else if (type == "edge_xxx") { /* 与 range.edge_cases 逐字符同名 */ }\n'
-            "  // … range 有几个 edge_cases 就几个 else if\n"
-            "  return 0;  // 禁止在源码写 finish(...); finish 是 Agent 工具\n"
-            "}\n"
-        )
-
-    return (
-        "请把 gen_plan.md 逐条翻译成完整的 gen.cpp 和 validator.cpp。\n"
-        "【分工】你只负责实现；禁止重新设计 edge_cases / API / 预算；"
-        "按第 5/6 节落地，第 8 节仅为短模板顺序提示。\n"
-        "【冲突原则】若 plan 第 5 节与第 1 节输入格式或标程读入矛盾"
-        "（例如要求 gen 打印答案/失败文案/排列），以第 1 节 + 标程读入为准，只打印输入。\n"
-        "【冲突原则 · 系统 API】若 plan 伪代码与系统【rnd.next 合法签名】/固定样板/generator.h API 冲突"
-        "（如 rnd.next(lo,hi,k)、opt<int>(\"type\")、裸 Chain）：以系统为准改写调用，"
-        "仍按 plan 的分支名、取值区间与【输入】字段落地。\n\n"
-        "【content 书写 · 必读】write_gen / write_validate 的 arguments 必须含完整 content"
-        "（从 #include 到 main 结尾 }）；禁止空调用、半截、摘要；宜短而全，防止 JSON 截断"
-        "（出现 recovered / missing_content 须立刻整份重写）。\n"
-        "【硬】gen.cpp 必须含 int main(int argc, char* argv[])；"
-        "registerGen / opt / type 分支均在 main 内；以 return 0; 结束；"
-        "禁止把 finish/write_gen/write_validate 等 Agent 工具名写进 C++。\n"
-        f"{skeleton}\n"
-        f"【range.json】\n```json\n{json.dumps(range_json, ensure_ascii=False, indent=2)}```\n\n"
-        f"{conflict_block}\n\n"
-        "要求：\n"
-        "1. 只 read_file('gen_plan.md') 一次；range.json 已在上方，禁止再读。\n"
-        "2. 首轮勿读 gen.cpp / validator.cpp；读完 plan 后直接 write_gen + write_validate"
-        "（各自带完整 content，可并行）。\n"
-        "   【双产物】若系统提示缺 validator：下一调用必须 write_validate，禁止再 write_gen；"
-        "缺 gen 时对称。一侧已成功勿反复空写。\n"
-        "3. 【规格优先级】gen_plan.md 第 5/6/7 节（第 8 节为短模板）> range.json > 上方冲突对照摘要；"
-        "但「gen 只打印输入」高于错误的答案输出步骤；"
-        "系统【rnd.next 合法签名】/固定样板/generator.h API 高于 plan 中的伪代码调用。\n"
-        "4. 覆盖 plan/range 中全部 edge_cases 分支与 constraints 变量 opt"
-        "（seed/index/count/type + 全部约束名）。\n"
-        "   【type 硬约束】必须 `string type = opt<string>(\"type\", \"random\")`，"
-        "并用 `if (type == \"random\")` / `else if (type == \"edge_xxx\")` 分支；"
-        "若 plan 误写 `opt<int>(\"type\")` 或 `type == 0`，以本条为准改成 string"
-        "（否则编译 no match for operator==）。\n"
-        "5. 严格按 gen_plan 第 4/5/7 节：小中档多样、大档与打满上界的 edge ≤K；满规模≠满状态。"
-        "若 plan 的 K 过大，大档仍按 ≤500 实现。\n"
-        "6. validator 按 plan 第 6 节清单实现（校验输入，不校验答案）。\n"
-        "7. 自检由系统在写入后自动/强制跑 run_self_check；"
-        "不要对每种 edge 手调 run_gen→run_validate→run_std。\n"
-        "8. 自检 OK 后 finish；若返回 FAIL，按日志改 write_*，勿空转手搓三连。\n"
-        f"{special_note}{resume_failure_block}"
+        parts.append("\n【输出描述】\n" + output_ref)
+    parts.append(
+        "\n【range.json】\n```json\n"
+        + json.dumps(range_json, ensure_ascii=False, indent=2)
+        + "```\n"
     )
+    if std_ref:
+        parts.append("\n【标程】\n```\n" + std_ref + "\n```")
+    if (special_samples_desc or "").strip():
+        parts.append(
+            "\n【特殊样例说明】"
+            + str(special_samples_count)
+            + " 组\n"
+            + special_samples_desc.strip()
+        )
+    return "\n".join(parts)
+
 
 
 def _classify_self_check_error(self_check_result: str) -> str:
@@ -900,6 +851,7 @@ def run_gen_agent(
     stmt_plain: str = "",
     std_code: str = "",
     resume_failure_block: str = "",
+    gen_user_hint: str = "",
     special_samples_desc: str = "",
     special_samples_count: int = 1,
     auto_discover_special: bool = False,
@@ -917,6 +869,42 @@ def run_gen_agent(
     from knowledge.few_shots import normalize_problem_type
 
     range_plain = _extract_range_plain(task)
+
+    # ---- 分析用户提示词：自动判断意图并提取后续阶段素材 ----
+    hint_analysis: dict[str, Any] = {}
+    original_gen_hint = (gen_user_hint or "").strip()
+    effective_gen_hint = original_gen_hint
+    if effective_gen_hint:
+        hint_analysis = analyze_gen_user_hint(
+            job,
+            problem_statement=stmt_plain,
+            data_range_desc=range_plain,
+            output_desc=output_plain,
+            std_code=std_code,
+            gen_user_hint=effective_gen_hint,
+            problem_type=eff_type,
+        )
+        if not hint_analysis.get("construct_supported", True):
+            reason = str(hint_analysis.get("unsupported_reason") or "")
+            reason = (reason[:120] + "…") if len(reason) > 120 else reason
+            job_store.add_progress(
+                job,
+                f"【HintAnalyzer】提示词中的特殊构造暂不支持：{reason}",
+            )
+        emphasis = str(hint_analysis.get("gen_strategy_emphasis") or "").strip()
+        if emphasis:
+            effective_gen_hint = (
+                f"{effective_gen_hint}\n\n【策略重点 · 务必遵守】\n{emphasis}"
+            )
+        # 约束类提示词也合并进造数据注意事项
+        constraints = hint_analysis.get("constraint_notes") or []
+        if constraints:
+            effective_gen_hint = (
+                f"{effective_gen_hint}\n\n【附加约束 · 普通 gen/validator 需保证】\n"
+                + "\n".join(f"- {c}" for c in constraints)
+            )
+        gen_user_hint = effective_gen_hint
+
     if not (std_for_prompt or "").strip():
         std_for_prompt = std_code or ""
         if len(std_for_prompt) > 12000:
@@ -961,11 +949,33 @@ def run_gen_agent(
     )
     range_json, typ, range_reused = _run_range_only_agent(
         job, job_dir, stmt_plain, range_plain, std_code, "", on_event,
+        gen_user_hint=gen_user_hint,
         special_samples_desc=special_samples_desc,
         special_samples_count=special_samples_count,
         auto_discover_special=auto_discover_special,
         existing_range=existing_for_review,
     )
+
+    # 若 HintAnalyzer 判定需要特殊构造：把 scheme 写入 range.json。
+    # 常规测例数仍由 Range Agent 决定；special 组由后续 SpecialCoder 阶段叠加。
+    analyzed_schemes = hint_analysis.get("special_schemes") if hint_analysis else None
+    if analyzed_schemes:
+        schemes = selected_schemes(analyzed_schemes)
+        if schemes:
+            range_json = dict(range_json or {})
+            range_json["special_schemes"] = schemes
+            range_json["special_samples_desc"] = (
+                str(original_gen_hint or gen_user_hint or "用户提示词触发的特殊构造")
+            )[:200]
+            range_path.write_text(
+                json.dumps(range_json, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+            job_store.add_progress(
+                job,
+                f"【HintAnalyzer】已注入 {len(schemes)} 条特殊方案到 range.json，"
+                f"常规 count={range_json.get('count')}，待 SpecialCoder 叠加",
+            )
+
     job_store.add_progress(
         job,
         f"Agent prompt stages: {stage_keys} | type={typ} | range_"
@@ -1001,6 +1011,7 @@ def run_gen_agent(
             planner_std_block,
             range_json or {},
             typ,
+            gen_user_hint=gen_user_hint,
             special_samples_desc=special_samples_desc,
             special_samples_count=special_samples_count,
             few_shot_block=planner_few_shot,
@@ -1047,16 +1058,8 @@ def run_gen_agent(
                 )
             retry_prompt = (
                 f"{user_prompt}\n\n"
-                "【上一次计划被判定为不完整】请严格按 8 个小节重写，保持简短"
-                f"（目标约 {PLAN_TARGET_CHARS} 字）：\n"
-                "1. 输入格式（对照标程写死） "
-                "2. 范围参数（仅 1 行 opt+constraints） "
-                "3. 多测与 sum "
-                "4. 规模分层（含小/中/大状态密度：小宽、中半开、大≤K） "
-                "5. edge_cases（每行一个；打满上界同行写 ≤K复用；禁止一边一新状态） "
-                "6. validator（ensuref 或 read*+skipBlanks+readEof；不验空白格式） "
-                "7. 复杂度预算（仅 O(...)+瓶颈一句+K=整数≤500；禁止逐 edge） "
-                "8. 实现思路（固定 4 行模板：include / 全 opt / random+引用第5节 / validator+自检；禁止展开 edge）"
+                "【上次计划不完整】请按系统提示重写：8 个小节都要有，"
+                "每节不超过行数上限，把决策写死。"
                 f"{multi_retry}"
             )
             try:
@@ -1069,33 +1072,27 @@ def run_gen_agent(
             job_store.add_progress(job, "【Plan】补写后仍不完整，再补一次（强制 K≤500 分层）")
             retry2 = (
                 f"{user_prompt}\n\n"
-                "【仍不合格】必须同时满足：\n"
-                "- 第 2 节仅 1 行；第 4 节写清小档放宽 / 中档半开 / 大档≤K；\n"
-                "- 第 5 节打满上界的 edge 同行写 ≤K复用；\n"
-                "- 第 7 节只写 O(...)+瓶颈+K=具体整数且 K≤500（禁止逐 edge、禁止数组长度假预算）；\n"
-                "- 第 8 节固定 4 行模板，禁止展开 edge；\n"
-                "- 保留 8 节与 skipBlanks+readEof / include（禁止裸 readEof；不要求 readEoln）。\n"
-                f"目标约 {PLAN_TARGET_CHARS} 字；只输出合格 Markdown 计划。"
+                "【上次计划仍不合格】缺写死的决策（分层、具体 K、edge 的 ≤K 复用、"
+                "第 8 节 4 行模板）。请按系统提示重写，不要用空话填行数。"
             )
             try:
                 plan_text = chat_text(system_prompt, retry2, temperature=0.2)
             except Exception as e:
                 job_store.add_progress(job, f"【Plan】第二次补写失败: {type(e).__name__}: {e}")
 
-        # 过长：压缩一次（仍须保留 8 节，含复杂度预算与可执行决策）
-        if _plan_too_long(plan_text):
-            job_store.add_progress(
-                job,
-                f"【Plan】计划过长 ({len(plan_text)} 字符 > {PLAN_SOFT_MAX_CHARS})，压缩一次",
+        # 某一节超过行数上限时，只压那一节，不用总字数删决策
+        over_sections = _plan_sections_over_cap(plan_text)
+        if over_sections:
+            from agent.prompts.stages import GEN_PLAN_SECTION_LINE_CAPS
+
+            detail = "、".join(
+                f"第 {n} 节>{GEN_PLAN_SECTION_LINE_CAPS[n]} 行" for n in over_sections
             )
+            job_store.add_progress(job, f"【Plan】计划超行（{detail}），压缩一次")
             compress_prompt = (
-                "请把下面的 gen_plan 压缩为更短 Markdown，保留全部 8 个小节与每个 edge_case 一行映射，"
-                "尤其保留第 4 节状态密度分层、第 5 节打满上界的 ≤K复用、第 6 节 ensuref/skipBlanks+readEof（不验格式）、"
-                "第 7 节仅 O(...) 与 K≤500（禁止逐 edge；禁止改成数组长度/与规模同阶假预算）。"
-                "第 2 节压成 1 行；第 8 节压成固定 4 行模板并【删除】一切 edge 展开与 opt/type 示例代码"
-                "（改为一句：分支前全 opt + string type，细则见 Coder 模板）。"
-                f"全文控制在约 {PLAN_TARGET_CHARS} 字以内（软上限 {PLAN_SOFT_MAX_CHARS}）。"
-                "删除复述、伪代码和空话；只输出压缩后的计划。\n\n"
+                f"【计划超行】{detail}。\n"
+                "只把超行的节压到系统提示的行数上限内，保留写死的数字、分支名、API 和 K。"
+                "不要用总字数删掉必写决策。只输出 Markdown 计划。\n\n"
                 f"【原计划】\n{plan_text}"
             )
             try:
@@ -1121,18 +1118,26 @@ def run_gen_agent(
 
     # ---- Execute 阶段：Coder 一次编码 + Gen Fixer 最多 4 轮 + 可选 Coder 重写 1 次 ----
     job_store.add_progress(job, "【Execute】Coder 第 1/1 轮：按 gen_plan 实现 gen/validator")
+    plan_body = ""
+    if plan_path.is_file():
+        try:
+            plan_body = plan_path.read_text(encoding="utf-8")
+        except OSError:
+            plan_body = ""
     coder_task = _build_coder_task(
         stmt_plain, range_plain, output_plain, std_for_prompt, range_json or {}, typ,
         resume_failure_block,
+        gen_user_hint=gen_user_hint,
         special_samples_desc=special_samples_desc,
         special_samples_count=special_samples_count,
+        plan_text=plan_body,
     )
     if not plan_path.is_file():
         # 无 plan 时回退：给完整上下文，避免 Coder 无规格可依
         coder_task = f"{task}\n\n【额外要求：无 gen_plan 回退】\n{coder_task}"
         job_store.add_progress(job, "【Execute】无 gen_plan.md，Coder 使用完整 task 回退")
     else:
-        job_store.add_progress(job, "【Execute】Coder 精简上下文：plan + range + 冲突对照摘要")
+        job_store.add_progress(job, "【Execute】Coder 用户消息只含计划、题面、标程与失败日志")
 
     coder_summary = agent_run(
         coder_task,
@@ -1150,6 +1155,13 @@ def run_gen_agent(
     max_fixer_attempts = 4
     fixer_summary = ""
 
+    def _fixer_system(fail_text: str) -> str:
+        missing = missing_gen_validator_exes(job_dir)
+        gate = fail_text or ""
+        if missing:
+            gate = "缺失可执行文件：" + ", ".join(missing) + "\n未编译\n" + gate
+        return prompts.build_gen_fixer_prompt(typ, gate)
+
     def _run_coder_rewrite(fail_text: str, label: str) -> str:
         """跑一轮 Coder Rewrite，返回 agent summary。"""
         job_store.add_progress(job, f"【{label}】启动 Coder Rewrite（按失败摘要重写 gen/validator）")
@@ -1157,13 +1169,15 @@ def run_gen_agent(
             stmt_plain, range_plain, range_json or {},
             fail_text,
             f"Coder 摘要: {coder_summary}\nFixer 摘要: {fixer_summary}",
+            std_for_prompt=std_for_prompt,
+            plan_text=plan_body,
         )
         retry_summary = agent_run(
             retry_task,
             max_steps=12,
             verbose=False,
             on_event=on_event,
-            system_prompt=prompts.build_coder_rewrite_prompt(typ),
+            system_prompt=prompts.build_coder_rewrite_prompt(typ, fail_text),
             tool_schemas=CODER_TOOL_SCHEMAS,
             write_check_discipline=True,
             self_check_fast=True,
@@ -1233,13 +1247,15 @@ def run_gen_agent(
                     stmt_plain, range_plain, range_json or {},
                     self_check_result, attempt, 2,
                     job_dir=job_dir,
+                    std_for_prompt=std_for_prompt,
+                    plan_text=plan_body,
                 )
                 retry_summary = agent_run(
                     retry_task,
                     max_steps=12,
                     verbose=False,
                     on_event=on_event,
-                    system_prompt=prompts.build_gen_fixer_prompt(typ),
+                    system_prompt=_fixer_system(self_check_result),
                     tool_schemas=GEN_FIXER_TOOL_SCHEMAS,
                     write_check_discipline=True,
                     self_check_fast=True,
@@ -1349,13 +1365,15 @@ def run_gen_agent(
             stmt_plain, range_plain, range_json or {},
             self_check_result, attempt, max_fixer_attempts,
             job_dir=job_dir,
+            std_for_prompt=std_for_prompt,
+            plan_text=plan_body,
         )
         fixer_summary = agent_run(
             fixer_task,
             max_steps=12,
             verbose=False,
             on_event=on_event,
-            system_prompt=prompts.build_gen_fixer_prompt(typ),
+            system_prompt=_fixer_system(self_check_result),
             tool_schemas=GEN_FIXER_TOOL_SCHEMAS,
             write_check_discipline=True,
             self_check_fast=True,

@@ -8,7 +8,9 @@ import os
 import zipfile
 from pathlib import Path
 
-_SANDBOX = Path(__file__).resolve().parent.parent / "sandbox"
+from utils.runtime_paths import bundle_root
+
+_SANDBOX = bundle_root() / "sandbox"
 
 
 def _exe(base: str) -> str:

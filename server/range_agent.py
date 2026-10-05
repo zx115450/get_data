@@ -277,6 +277,7 @@ def propose_range_json(
     problem_type: str = "",
     std_code: str = "",
     lang: str = "cpp",
+    gen_user_hint: str = "",
     special_samples_desc: str = "",
     special_samples_count: int = 1,
     auto_discover_special: bool = False,
@@ -284,6 +285,7 @@ def propose_range_json(
     """调 LLM 只生成 range.json，返回清洗并校验后的 dict（不含 std_cmd）。
 
     题型由 Range Agent 写入 range.json.problem_type（不单独调大模型判型；忽略 GUI 传入题型）。
+    gen_user_hint：用户提示词，告诉 Range Agent 造数据/规划范围时需要注意什么。
     auto_discover_special：用户未填特殊提示时，仍根据标程/题面自动挖特殊方案。
     """
     from knowledge.few_shots import (
@@ -325,6 +327,14 @@ def propose_range_json(
         special_samples_desc, special_samples_count, auto_discover_special,
     )
 
+    gen_hint_block = ""
+    if (gen_user_hint or "").strip():
+        gen_hint_block = (
+            "\n\n【用户提示词 · 造数据注意事项】\n"
+            f"{gen_user_hint.strip()}\n"
+            "以上为用户对数据生成/范围规划的额外要求，请务必在写 range.json 与后续 gen.cpp 时遵守。\n"
+        )
+
     task = (
         f"请只产出 range.json（含 problem_type）。\n\n"
         f"【题面】\n{stmt}\n\n"
@@ -335,6 +345,7 @@ def propose_range_json(
         f"{pre_titles_block}"
         f"{struct_hint_block}"
         f"{special_block}"
+        f"{gen_hint_block}"
         f"\ncount 由你根据覆盖需求自定（常规样例数），不得小于 {MIN_REGULAR_COUNT}；"
         f"统一规则 count ≥ max(15, 3^k)（k=小中大轴数；三维即 ≥27，不要写建议≥30）；"
         f"用户未另行指定时不要无故写成小于 {MIN_REGULAR_COUNT}。"

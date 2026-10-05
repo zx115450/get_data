@@ -162,16 +162,83 @@ class TestPromptAssembly:
         from agent.prompts.core import RND_NEXT_API_CARD
 
         coder = prompts.build_coder_prompt("array")
-        fixer = prompts.build_gen_fixer_prompt("array")
+        fixer = prompts.build_gen_fixer_prompt("array", "error: rnd.next(0, 100, 1)")
         assert "rnd.next(lo, hi, decimals)" in coder or "禁止自造第三参数" in coder
         assert RND_NEXT_API_CARD[:20] in coder
         assert "禁止自造第三参数" in fixer or "rnd.next(0, 100, 1)" in fixer
         assert "整数缩放" in coder or "tenths" in coder
+        whitespace = prompts.build_gen_fixer_prompt(
+            "array", "FAIL validate Unexpected white-space readEoln"
+        )
+        assert "skipBlanks" in whitespace or "strict" in whitespace
+        assert "FlowerChain" not in whitespace
+        assert "禁止自造第三参数" not in whitespace
+        assert len(whitespace) < len(coder)
 
     def test_gen_fixer_prompt_missing_exe_precondition(self):
         p = prompts.build_gen_fixer_prompt("array")
         assert "gen 未编译" in p or "write_gen + write_validate" in p
         assert "局部" in p  # 禁止局部边角修补
+
+    def test_plan_budgets_are_per_section_lines(self):
+        from agent.prompts.stages import (
+            CHECKER_PLAN_SECTION_LINE_CAPS,
+            GEN_PLAN_SECTION_LINE_CAPS,
+            format_section_line_caps,
+        )
+
+        planner = prompts.build_planner_prompt()
+        checker = prompts.build_checker_planner_prompt()
+        assert "不设总字数" in planner
+        assert "1200～1600" not in planner
+        assert format_section_line_caps(GEN_PLAN_SECTION_LINE_CAPS) in planner
+        assert "不设总字数" in checker
+        assert "1000～1500" not in checker
+        assert format_section_line_caps(CHECKER_PLAN_SECTION_LINE_CAPS) in checker
+
+    def test_checker_user_message_has_materials_not_rules(self):
+        from runners.prompts import build_checker_coder_task, build_checker_planner_user
+
+        planner = build_checker_planner_user(
+            "题面", "n<=10", "一个整数", "int main(){cout<<1;}", {"count": 1},
+        )
+        assert "【题面】" in planner
+        assert "【标程】" in planner
+        assert "禁止指数" not in planner
+        assert "应使用内置 checker" not in planner
+        coder = build_checker_coder_task(
+            "题面", "n<=10", "一个整数", "cout<<1;", {"count": 1},
+            plan_text="## 1. 判定类型\n唯一答案",
+            failure_context="FAIL logic",
+        )
+        assert "【计划】" in coder
+        assert "【失败日志】" in coder
+        assert "quitf(_pe)" not in coder
+        assert "禁止 ouf.readInt" not in coder
+
+    def test_section_line_cap_ignores_fences(self):
+        from agent.prompts.stages import GEN_PLAN_SECTION_LINE_CAPS, sections_over_line_cap
+
+        body = "\n".join([
+            "## 1. 输入格式",
+            "无规模头",
+            "## 8. 实现思路",
+            "```",
+            "1. include: testlib.h",
+            "2. opt",
+            "3. random",
+            "4. validator",
+            "```",
+        ])
+        assert 8 not in sections_over_line_cap(body, GEN_PLAN_SECTION_LINE_CAPS)
+        long_4 = "## 4. 规模分层\n" + "\n".join(f"行{i}" for i in range(20))
+        assert 4 in sections_over_line_cap(long_4, GEN_PLAN_SECTION_LINE_CAPS)
+
+    def test_review_fixer_may_edit_validator(self):
+        p = prompts.build_fixer_prompt()
+        assert "write_validate" in p
+        assert "不要改 range.json / validator.cpp" not in p
+        assert "validator.cpp" in p
 
 
 class TestCoderTaskSkeleton:
@@ -187,14 +254,13 @@ class TestCoderTaskSkeleton:
             eff_type="array",
             resume_failure_block="",
         )
-        assert "【最短可编骨架 · 必遵守】" in task
-        assert "int main(int argc, char* argv[])" in task
-        assert "registerGen(argc, argv, 1)" in task
-        assert "return 0;" in task
-        assert "禁止在源码写 finish" in task or "finish 是 Agent 工具" in task
-        assert "【最短可编骨架 · 树/图 · 必遵守】" not in task
-        assert "系统 API" in task
-        assert "rnd.next(lo,hi,k)" in task or "合法签名" in task
+        assert "【最短可编骨架" not in task
+        assert "【题面】" in task
+        assert "【标程】" in task
+        assert "系统 API" not in task
+        system = prompts.build_coder_prompt("array")
+        assert "int main(int argc, char* argv[])" in system
+        assert "registerGen" in system
 
     def test_tree_coder_task_keeps_graph_skeleton(self):
         from runners.agent import _build_coder_task
@@ -208,9 +274,11 @@ class TestCoderTaskSkeleton:
             eff_type="tree",
             resume_failure_block="",
         )
-        assert "【最短可编骨架 · 树/图 · 必遵守】" in task
-        assert '#include "generator.h"' in task
-        assert "int main(int argc, char* argv[])" in task
+        assert "【最短可编骨架" not in task
+        assert "题型: tree" in task
+        system = prompts.build_coder_prompt("tree")
+        assert "unweight::Tree" in system
+        assert "int main(int argc, char* argv[])" in system
 
 
 class TestGenFixerMissingExe:
@@ -227,10 +295,12 @@ class TestGenFixerMissingExe:
             max_attempts=4,
             job_dir=tmp_path,
         )
-        assert "【前置条件 · 硬】" in task
-        assert "write_gen(完整源码)" in task or "立刻 write_gen" in task
-        assert "修边角" in task or "局部补丁" in task
-        assert "int main(int argc, char* argv[])" in task
+        assert "【失败日志】" in task
+        assert "缺失可执行文件" in task
+        assert "【最短可编骨架" not in task
+        system = prompts.build_gen_fixer_prompt("array", "缺失可执行文件：gen.exe\n未编译")
+        assert "int main(int argc, char* argv[])" in system
+        assert "局部" in system
 
     def test_with_exes_keeps_patch_workflow(self, tmp_path):
         from runners.prompts import build_gen_fixer_task, _artifact_exe_name
@@ -246,6 +316,7 @@ class TestGenFixerMissingExe:
             max_attempts=4,
             job_dir=tmp_path,
         )
-        assert "【前置条件 · 硬】" not in task
-        assert "根据失败日志修复" in task or "自检失败摘要" in task
-        assert 'read_file("gen.cpp")' in task
+        assert "【失败日志】" in task
+        assert "【题面】" in task
+        assert "根据失败类型判断根因" not in task
+        assert "不要改 validator" not in task

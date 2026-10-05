@@ -31,17 +31,12 @@ int main(int argc, char *argv[]) {
     // }
     // inf.readEof();
 
-    // ---- TODO: 从 ouf 读取路径 ----
-    // 示例：
-    // int k = ouf.readInt(1, n, "k");
-    // ouf.readEoln();
-    // vector<int> path(k);
-    // for (int i = 0; i < k; ++i) {
-    //     path[i] = ouf.readInt(1, n, "v");
-    //     if (i + 1 < k) ouf.readSpace();
-    // }
-    // ouf.readEoln();
-    // ouf.readEof();
+    // ---- TODO: 从 ouf 读取路径（点数按题意，必须读满）----
+    // 禁止 ouf.readInt / readLong / readDouble / readEoln / readSpace / readEof。
+    // 每个数：if (ouf.seekEof()) quitf(_wa, "missing token");
+    //         string s = ouf.readToken();
+    //         long long v; try { v = stoll(s); } catch (...) { quitf(_wa, "bad token"); }
+    // 所需字段读完后：while (!ouf.seekEof()) ouf.readToken();
 
     // ---- TODO: 检查路径合法性 ----
     // 1. 起点/终点是否与题意一致
@@ -49,7 +44,7 @@ int main(int argc, char *argv[]) {
     // 3. 是否重复访问（若题面要求简单路径）
     // 4. 长度/权重是否满足约束
     // 满足则 quitf(_ok, ...)，否则 quitf(_wa, ...)
-    // 格式错误用 quitf(_pe, "...");
+    // 答案规则合法 quitf(_ok)（AC），不合法 quitf(_wa)（WA）。禁止 _pe / 格式检查。
 
     // 默认占位：未替换 TODO 时必须失败，避免不读 ouf 就 _ok 触发 dirt/PE。
     quitf(_fail, "TODO: replace template placeholder");

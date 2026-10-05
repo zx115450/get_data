@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.llm import embed_text
+from utils.runtime_paths import bundle_root, user_root
 from knowledge.few_shots_cpp import (
     CPP_ARRAY_EXAMPLE,
     CPP_TREE_EXAMPLE,
@@ -57,14 +58,9 @@ _TEMPLATE_CONTENT: dict[str, str] = {
     "interactive": CPP_INTERACTIVE_EXAMPLE,
 }
 
-# 项目根目录
-_ROOT = Path(__file__).resolve().parent.parent
-
-# 可随仓库分享的种子语料（别人 clone/下载后直接可用）
-_SEED_FILE = _ROOT / "data" / "few_shots_rag_corpus.json"
-
-# 本地运行副本（.cache 仍 gitignore；首次从 seed 复制）
-_CACHE_DIR = _ROOT / ".cache"
+# 种子语料随安装包只读分发；运行副本写在用户目录
+_SEED_FILE = bundle_root() / "data" / "few_shots_rag_corpus.json"
+_CACHE_DIR = user_root() / ".cache"
 _CORPUS_FILE = _CACHE_DIR / "few_shots_rag_corpus.json"
 
 # 语料项类型
@@ -196,8 +192,11 @@ def _save_corpus(data: dict, sync_seed: bool = True) -> None:
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _CORPUS_FILE.write_text(payload, encoding="utf-8")
     if sync_seed:
-        _SEED_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _SEED_FILE.write_text(payload, encoding="utf-8")
+        try:
+            _SEED_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _SEED_FILE.write_text(payload, encoding="utf-8")
+        except OSError:
+            pass
 
 
 def _init_template_corpus() -> dict:
@@ -916,7 +915,7 @@ def merge_corpus_from_file(path: str | Path, **kwargs) -> dict:
 
 def list_data_corpus_files() -> list[dict]:
     """列出 data/ 下可供合并的 *.json 文件。"""
-    data_dir = _ROOT / "data"
+    data_dir = bundle_root() / "data"
     if not data_dir.is_dir():
         return []
     out = []

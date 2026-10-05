@@ -9,6 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # 额外排除：异常目录名 / 本脚本产物
 EXTRA_EXCLUDE_PREFIXES = ("{4}",)
+# 分享包不带 pyproject.toml：避免对方 pip install -e . 误走 editable 构建；
+# 依赖以 requirements.txt 为准即可。
+EXTRA_EXCLUDE_FILES = frozenset({"pyproject.toml"})
 
 
 def list_pack_paths() -> list[str]:
@@ -22,6 +25,8 @@ def list_pack_paths() -> list[str]:
             continue
         norm = p.replace("\\", "/")
         if norm.endswith(".zip"):
+            continue
+        if Path(norm).name in EXTRA_EXCLUDE_FILES:
             continue
         if any(norm == pref or norm.startswith(pref + "/") for pref in EXTRA_EXCLUDE_PREFIXES):
             continue

@@ -77,8 +77,12 @@ TOOL_SCHEMAS = [
     ),
     _schema(
         "read_file",
-        "读取工作目录下的文件。查上一版源码请用 path=gen.cpp 或 validator.cpp（不要用项目根路径）。",
-        {"path": {"type": "string", "description": "相对工作目录，如 gen.cpp / validator.cpp / range.json"}},
+        "读取工作目录下的文件。查上一版源码请用 path=gen.cpp 或 validator.cpp（不要用项目根路径）。"
+        "源码类（.cpp/.h/.py）阈值更大（30k）；超长时默认截头尾，传 full=true 可拿完整文件（仅在确实需要看中间分支时用）。",
+        {
+            "path": {"type": "string", "description": "相对工作目录，如 gen.cpp / validator.cpp / range.json"},
+            "full": {"type": "boolean", "description": "true 时不截断，返回完整文件内容（默认 false）"},
+        },
         ["path"],
     ),
     _schema(
@@ -187,7 +191,9 @@ TOOL_SCHEMAS = [
         "write_checker",
         "把【完整】special judge / checker C++ 源码写到工作目录 checker.cpp 并 g++ 编译。"
         "仅当答案不唯一或需额外判定时使用；若只需按行/词/浮点/YesNo 比较，请改用 use_builtin_checker。"
-        "SPJ 只验答案合法性（_ok/_wa），不验输出格式；读完后 seekEof 排空再 quit。"
+        "SPJ 只验答案规则合法性：选手结果只有 _ok（AC）与 _wa（WA），禁止 _pe / _pc。"
+        "读 ouf 前先 seekEof，已结束则 _wa；readToken 后 try/catch stoll/stod，异常 _wa；"
+        "禁止 ouf.readInt/readEoln。所需字段读完后再排空。"
         "复杂度：设计 ≤1s，运行硬超时 2s；须符合 plan 第 6 节预算。"
         "只用 testlib 真实 API；禁止 isNumber；编译失败会删除旧 exe 且不计写次数额度。"
         "带空格整句用 readLine，禁止 readToken(\"s\")。",
@@ -196,7 +202,8 @@ TOOL_SCHEMAS = [
                 "type": "string",
                 "description": (
                     "完整 checker.cpp（#include \"testlib.h\"，registerTestlibCmd(...)；"
-                    "只判合法性；quit 前排空 ouf；禁止 isNumber / 严格格式 _pe）"
+                    "只判答案规则；合法 _ok、不合法 _wa；quit 前排空 ouf；"
+                    "禁止 isNumber / _pe / _pc / ouf 格式检查）"
                 ),
             }
         },
@@ -212,7 +219,7 @@ TOOL_SCHEMAS = [
                 "description": (
                     "lcmp=按行·严格行结构 | wcmp=按token·忽略换行(唯一答案首选) | "
                     "rcmp4=浮点EPS=1e-4 | rcmp6=浮点EPS=1e-6 | rcmp9=浮点EPS=1e-9 | "
-                    "yesno=大小写不敏感Yes/No"
+                    "yesno=不要用（无法识别的词会 _pe）；Yes/No 改自定义"
                 ),
             },
         },

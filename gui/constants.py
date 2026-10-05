@@ -3,7 +3,9 @@ import os
 
 from dotenv import load_dotenv
 
-load_dotenv()
+from utils.runtime_paths import env_file
+
+load_dotenv(env_file())
 
 _SERVER_HOST = os.getenv("SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1"
 _SERVER_PORT = int(os.getenv("SERVER_PORT") or "8000")

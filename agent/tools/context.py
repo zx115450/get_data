@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from sandbox.run import parse_memory_limit_mb, safe_run
+from utils.runtime_paths import bundle_root, user_root
 
 # testlib.h / generator.h / 内置 checker 源码（随项目分发）
 # 编译时用 -I sandbox，job 目录不再落盘头文件；打包源码时从 sandbox 取头文件。
-_SANDBOX = Path(__file__).resolve().parent.parent.parent / "sandbox"
+_SANDBOX = bundle_root() / "sandbox"
 TESTLIB_H = _SANDBOX / "testlib.h"
 GENERATOR_H = _SANDBOX / "generator.h"
 CHECKER_SRC_DIR = _SANDBOX / "checker"
@@ -42,8 +43,8 @@ BUILTIN_CHECKER_HELP = """【内置 checker 含义 · testlib ── 对比表�
 │ rcmp9  │ EPS=1e-9 │ 同上，误差 ≤1e-9。                                     │
 │        │          │ 适合：题面标注 1e-9 / 高精度浮点。                      │
 ├────────┼──────────┼────────────────────────────────────────────────────────┤
-│ yesno  │ 大小写   │ 逐 token 读取，upperCase() 后与 "YES"/"NO" 比对。      │
-│        │ 不敏感   │ 适合：答案只有 Yes/No（或 YES/NO）二选一的判断题。     │
+│ yesno  │ 不要用   │ 无法识别的词会 quitf(_pe)，不是 WA。                   │
+│        │          │ Yes/No 改自定义：不是 YES/NO 则 _wa，与 ans 不同则 _wa。│
 └────────┴──────────┴────────────────────────────────────────────────────────┘
 多解 / 构造 / 需验合法性 → 不要用内置，改 write_checker 或 use_checker_template。
 """
@@ -96,14 +97,6 @@ def _include_flags() -> str:
     """g++ -I 指向公共 sandbox，使 #include \"testlib.h\" / \"generator.h\" 无需拷贝到 job。"""
     inc = _SANDBOX.resolve().as_posix()
     return f'-I"{inc}"'
-
-
-SPECIAL_META_DIR_NAME = "special_meta"
-
-# Windows MinGW 默认栈约 1MB，树/图 gen·validator 递归判连通在链上易炸；对齐标程 16MB。
-# POSIX 链接 -z stack-size 可能不被支持，运行时再用 RLIMIT_STACK（stack_limit_mb）兜底。
-DEFAULT_STACK_BYTES = 16 * 1024 * 1024  # 16MB
-DEFAULT_STACK_MB = DEFAULT_STACK_BYTES // (1024 * 1024)
 
 
 def _stack_link_flags(stack_bytes: int | None) -> str:
@@ -216,8 +209,7 @@ def _resolve_std_cmd() -> str:
         return str(p.resolve())
     # 相对项目根的路径：拼成绝对路径（若存在）
     try:
-        root = Path(__file__).resolve().parent.parent.parent
-        cand = (root / cmd).resolve()
+        cand = (user_root() / cmd).resolve()
         if cand.is_file():
             return str(cand)
     except Exception:

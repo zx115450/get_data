@@ -37,20 +37,41 @@ def write_file(path: str, content: str) -> str:
     return f"OK: wrote {len(content)} chars to {p}"
 
 
-def read_file(path: str) -> str:
-    """读取 job 目录下的文件（如 gen.cpp / validator.cpp）。"""
+# 源码类文件：LLM 修复时需要看到完整结构（含全部 edge 分支），给更大阈值
+_SOURCE_SUFFIXES = (".cpp", ".cc", ".cxx", ".h", ".hpp", ".py", ".c", ".java")
+# 默认阈值（非源码：plan / range.json / 日志等）
+_DEFAULT_READ_LIMIT = 12000
+# 源码阈值：gen/validator/checker 通常 < 30k，超长时才截断
+_SOURCE_READ_LIMIT = 30000
+
+
+def read_file(path: str, full: bool = False) -> str:
+    """读取 job 目录下的文件（如 gen.cpp / validator.cpp / checker.cpp）。
+
+    源码类文件（.cpp/.h/.py 等）给更大阈值（30k），避免修复时看不到中间分支；
+    full=True 时完全旁路截断（磁盘始终是完整文件，只是喂回 LLM 时截）。
+    """
     p = _resolve(path)
     if not p.exists():
         return f"ERROR: {path} not found (resolved: {p})"
     text = p.read_text(encoding="utf-8")
-    # 超大文件截断，避免下一轮 413；完整文件仍在磁盘
-    if len(text) > 12000:
-        return (
-            text[:6000]
-            + f"\n\n/* ... file has {len(text)} chars, middle omitted ... */\n\n"
-            + text[-4000:]
-        )
-    return text
+    if full:
+        return text
+    suffix = p.suffix.lower()
+    limit = _SOURCE_READ_LIMIT if suffix in _SOURCE_SUFFIXES else _DEFAULT_READ_LIMIT
+    if len(text) <= limit:
+        return text
+    # 源码：头多留（含 #include/全局/opt 注册），尾留 main 结尾；其它文件对半
+    if suffix in _SOURCE_SUFFIXES:
+        head, tail = int(limit * 0.55), int(limit * 0.40)
+    else:
+        head, tail = limit // 2, limit // 2
+    return (
+        text[:head]
+        + f"\n\n/* ... file has {len(text)} chars, middle omitted; "
+        f"call read_file(path, full=True) to see all ... */\n\n"
+        + text[-tail:]
+    )
 
 
 def finish(summary: str = "") -> str:

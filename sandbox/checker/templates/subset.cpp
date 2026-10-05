@@ -27,23 +27,18 @@ int main(int argc, char *argv[]) {
     // inf.readEoln();
     // inf.readEof();
 
-    // ---- TODO: 读取 ouf 中的子集 ----
-    // 示例：
-    // int k = ouf.readInt(0, n, "k");
-    // ouf.readEoln();
-    // vector<int> chosen(k);
-    // for (int i = 0; i < k; ++i) {
-    //     chosen[i] = ouf.readInt(1, n, "index");
-    //     if (i + 1 < k) ouf.readSpace();
-    // }
-    // ouf.readEoln();
-    // ouf.readEof();
+    // ---- TODO: 读取 ouf 中的子集（个数与元素必须读满）----
+    // 禁止 ouf.readInt / readLong / readDouble / readEoln / readSpace / readEof。
+    // 每个数：if (ouf.seekEof()) quitf(_wa, "missing token");
+    //         string s = ouf.readToken();
+    //         long long v; try { v = stoll(s); } catch (...) { quitf(_wa, "bad token"); }
+    // 所需字段读完后：while (!ouf.seekEof()) ouf.readToken();
 
     // ---- TODO: 检查子集合法性 ----
     // 1. 下标是否合法、是否重复（若题面要求不重复）
     // 2. 按题意检查约束（如和等于目标、大小符合要求、某种覆盖性质等）
     // 满足则 quitf(_ok, ...)，否则 quitf(_wa, ...)
-    // 格式错误用 quitf(_pe, "...");
+    // 答案规则合法 quitf(_ok)（AC），不合法 quitf(_wa)（WA）。禁止 _pe / 格式检查。
 
     // 默认占位：未替换 TODO 时必须失败，避免不读 ouf 就 _ok 触发 dirt/PE。
     quitf(_fail, "TODO: replace template placeholder");

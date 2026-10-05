@@ -4,7 +4,6 @@ from __future__ import annotations
 from .builders import (
     build_checker_coder_prompt,
     build_checker_planner_prompt,
-    build_checker_prompt,
     build_coder_prompt,
     build_coder_rewrite_prompt,
     build_fixer_prompt,
@@ -75,7 +74,6 @@ __all__ = [
     "build_special_fixer_prompt",
     "build_checker_planner_prompt",
     "build_checker_coder_prompt",
-    "build_checker_prompt",
     "build_reviewer_prompt",
     "build_fixer_prompt",
     "default_full_prompt",

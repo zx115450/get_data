@@ -2,19 +2,18 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pathlib import Path
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_ROOT = Path(__file__).resolve().parent.parent
+from utils.runtime_paths import env_file
 
 
 class Settings(BaseSettings):
     """从环境变量 / .env 读取；字段名对应 LLM_API_KEY 等大写环境变量。"""
 
     model_config = SettingsConfigDict(
-        env_file=str(_ROOT / ".env"),
+        env_file=str(env_file()),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,

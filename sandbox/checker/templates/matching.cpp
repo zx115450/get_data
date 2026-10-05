@@ -29,26 +29,19 @@ int main(int argc, char *argv[]) {
     // }
     // inf.readEof();
 
-    // ---- TODO: 读取 ouf 中的匹配 ----
-    // 示例：
-    // int k = ouf.readInt(0, n / 2, "k");
-    // ouf.readEoln();
-    // vector<pair<int,int>> matched(k);
-    // for (int i = 0; i < k; ++i) {
-    //     int u = ouf.readInt(1, n, "u");
-    //     ouf.readSpace();
-    //     int v = ouf.readInt(1, n, "v");
-    //     matched[i] = {u, v};
-    //     ouf.readEoln();
-    // }
-    // ouf.readEof();
+    // ---- TODO: 读取 ouf 中的匹配（组数必须读满）----
+    // 禁止 ouf.readInt / readLong / readDouble / readEoln / readSpace / readEof。
+    // 每个数：if (ouf.seekEof()) quitf(_wa, "missing token");
+    //         string s = ouf.readToken();
+    //         long long v; try { v = stoll(s); } catch (...) { quitf(_wa, "bad token"); }
+    // 所需字段读完后：while (!ouf.seekEof()) ouf.readToken();
 
     // ---- TODO: 检查匹配合法性 ----
     // 1. 每条边是否存在于图中（或题面允许的边集合）
     // 2. 各点是否至多出现一次
     // 3. 大小/权重是否满足题意
     // 满足则 quitf(_ok, ...)，否则 quitf(_wa, ...)
-    // 格式错误用 quitf(_pe, "...");
+    // 答案规则合法 quitf(_ok)（AC），不合法 quitf(_wa)（WA）。禁止 _pe / 格式检查。
 
     // 默认占位：未替换 TODO 时必须失败，避免不读 ouf 就 _ok 触发 dirt/PE。
     quitf(_fail, "TODO: replace template placeholder");

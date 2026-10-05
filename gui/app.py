@@ -77,6 +77,7 @@ class App:
         self.special_count_var = tk.StringVar(value="1")  # 每方案样例数（默认 1 组即可）
         self.time_limit_var = tk.StringVar(value="5000")  # time_limit_ms，默认 5s
         self.memory_limit_var = tk.StringVar(value="1024")  # memory_limit_mb，默认 1024MB
+        self.gen_user_hint_var = tk.StringVar(value="")  # 用户提示词：造数据时需要注意什么
         self.special_desc_var = tk.StringVar(value="")
         self.auto_discover_special_var = tk.BooleanVar(value=False)  # 无提示时自动挖特殊方案
         self.special_schemes: list[dict] = []  # Range 阶段挖出的特殊方案（含 selected）
@@ -453,7 +454,7 @@ class App:
         # 5) 数据方案 range
         tab_plan = _build_tab("plan", "5. 数据方案")
         tip4 = ttk.Frame(tab_plan)
-        tip4.pack(fill="x", padx=4, pady=(4, 8))
+        tip4.pack(fill="x", padx=4, pady=(2, 4))
         self._plan_tip_label = ttk.Label(
             tip4, text="可先点「生成方案」：常规样例数由 AI 自定（≥15）；提交时审核 range（合理复用/不合理重写）",
             bootstyle="secondary",
@@ -461,77 +462,72 @@ class App:
         self._plan_tip_label.pack(side="left")
         self._tip_labels.append(self._plan_tip_label)
         self.btn_propose = ttk.Button(
-            tip4, text="用大模型生成方案", bootstyle="success", command=self.on_propose_range,
+            tip4, text="生成方案", bootstyle="success", command=self.on_propose_range,
         )
-        self.btn_propose.pack(side="right", padx=2)
+        self.btn_propose.pack(side="right", padx=(2, 0))
         self.btn_clear_plan = ttk.Button(
-            tip4, text="清空方案", bootstyle="outline-secondary", command=self.clear_range_plan,
+            tip4, text="清空", bootstyle="outline-secondary", command=self.clear_range_plan,
         )
-        self.btn_clear_plan.pack(side="right", padx=2)
+        self.btn_clear_plan.pack(side="right", padx=(2, 0))
 
-        summary = ttk.Labelframe(tab_plan, text="方案概览", padding=6)
-        summary.pack(fill="x", padx=4, pady=4)
-        # 三行：样例数 / 时空限制 / 状态文案（状态行独占一行，避免被挤窄）
-        summary.columnconfigure(4, weight=1)
-        ttk.Label(summary, text="常规样例数：", font=("Segoe UI", 10, "bold")).grid(
-            row=0, column=0, sticky="w", padx=(0, 4),
+        summary = ttk.Labelframe(tab_plan, text="方案概览", padding=4)
+        summary.pack(fill="x", padx=4, pady=(0, 4))
+        # 紧凑一行：常规 / 每方案 / 总样例 / 时限 / 内存
+        ttk.Label(summary, text="常规：", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=0, sticky="w", padx=(0, 2),
         )
-        self.count_entry = ttk.Entry(summary, textvariable=self.count_var, width=8)
-        self.count_entry.grid(row=0, column=1, sticky="w", padx=(0, 12))
-        ttk.Label(summary, text="每方案样例数：", font=("Segoe UI", 10, "bold")).grid(
-            row=0, column=2, sticky="w", padx=(0, 4),
-        )
-        self.special_count_entry = ttk.Entry(summary, textvariable=self.special_count_var, width=8)
-        self.special_count_entry.grid(row=0, column=3, sticky="w", padx=(0, 12))
+        self.count_entry = ttk.Entry(summary, textvariable=self.count_var, width=7)
+        self.count_entry.grid(row=0, column=1, sticky="w", padx=(0, 8))
+        # 当前前端不展示构造特殊情况功能：「每方案」输入框隐藏
+        # ttk.Label(summary, text="每方案：", font=("Segoe UI", 9, "bold")).grid(...)
+        # self.special_count_entry = ttk.Entry(summary, textvariable=self.special_count_var, width=7)
+        self.special_count_entry = ttk.Entry(summary, textvariable=self.special_count_var, width=7)
         self.total_count_label = ttk.Label(summary, text="总样例数：—", bootstyle="secondary")
-        self.total_count_label.grid(row=0, column=4, sticky="w")
-        ttk.Label(summary, text="时限(ms)：", font=("Segoe UI", 10, "bold")).grid(
-            row=1, column=0, sticky="w", padx=(0, 4), pady=(8, 0),
+        self.total_count_label.grid(row=0, column=2, sticky="w")
+        ttk.Label(summary, text="时限(ms)：", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=3, sticky="w", padx=(8, 2),
         )
-        ttk.Entry(summary, textvariable=self.time_limit_var, width=8).grid(
-            row=1, column=1, sticky="w", padx=(0, 12), pady=(8, 0),
+        ttk.Entry(summary, textvariable=self.time_limit_var, width=7).grid(
+            row=0, column=4, sticky="w", padx=(0, 8),
         )
-        ttk.Label(summary, text="内存(MB)：", font=("Segoe UI", 10, "bold")).grid(
-            row=1, column=2, sticky="w", padx=(0, 4), pady=(8, 0),
+        ttk.Label(summary, text="内存(MB)：", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=5, sticky="w", padx=(0, 2),
         )
-        ttk.Entry(summary, textvariable=self.memory_limit_var, width=8).grid(
-            row=1, column=3, sticky="w", padx=(0, 12), pady=(8, 0),
+        ttk.Entry(summary, textvariable=self.memory_limit_var, width=7).grid(
+            row=0, column=6, sticky="w", padx=(0, 4),
         )
         ttk.Label(summary, textvariable=self.plan_status, bootstyle="info").grid(
-            row=2, column=0, columnspan=5, sticky="w", pady=(8, 0),
+            row=1, column=0, columnspan=7, sticky="ew", pady=(4, 0),
         )
 
-        special_frm = ttk.Labelframe(
+        gen_user_hint_frm = ttk.Labelframe(
             tab_plan,
-            text="特殊情况提示（非空则挖 1 条；点「模式」可手改 mutate/build）",
-            padding=4,
+            text="造数据提示词（告诉 AI 生成数据时需要额外注意什么）",
+            padding=2,
         )
-        special_frm.pack(fill="x", padx=4, pady=(0, 2))
-        # 用多行文本：单行 Entry 在中文 IME 未上屏时点按钮易读到空串，导致不挖方案
-        self.special_desc_text = ScrolledText(
-            special_frm, height=2, font=("Segoe UI", 10), wrap="word", autohide=True,
+        gen_user_hint_frm.pack(fill="x", padx=4, pady=(0, 2))
+        self.gen_user_hint_text = ScrolledText(
+            gen_user_hint_frm, height=2, font=("Segoe UI", 10), wrap="word", autohide=True,
         )
-        self.special_desc_text.pack(fill="x", expand=False, padx=2, pady=2)
-        ttk.Checkbutton(
-            special_frm,
-            text="自动挖掘特殊方案（未填提示时由大模型产出 1 条）",
-            variable=self.auto_discover_special_var,
-            bootstyle="round-toggle",
-        ).pack(anchor="w", padx=2, pady=(2, 0))
+        self.gen_user_hint_text.pack(fill="x", expand=False, padx=2, pady=2)
 
-        # 下方可拖拽：上=特殊方案（优先高度），下=约束/边界
+        # 保留旧控件引用，避免 _get_special_desc / _set_special_desc 报错；
+        # 构造特殊情况功能暂时不在前端展示。
+        self.special_desc_text = None  # type: ignore[assignment]
+
+        # 下方可拖拽：上=特殊方案（优先高度），下=约束/边界/特殊约束
         self._plan_vpaned = ttk.Panedwindow(tab_plan, orient="vertical")
         self._plan_vpaned.pack(fill="both", expand=True, padx=4, pady=(0, 4))
 
         schemes_frm = ttk.Labelframe(
             self._plan_vpaned,
             text="特殊方案（点「模式」切换；双击/右键编辑）",
-            padding=6,
+            padding=4,
         )
         self._plan_vpaned.add(schemes_frm, weight=3)
 
         scheme_btns = ttk.Frame(schemes_frm)
-        scheme_btns.pack(fill="x", pady=(0, 6))
+        scheme_btns.pack(fill="x", pady=(0, 4))
         for text, style, cmd in (
             ("编辑", "info-outline", self._edit_selected_scheme),
             ("新增", "success-outline", self._add_scheme),
@@ -539,13 +535,8 @@ class App:
             ("删除", "danger-outline", self._delete_selected_scheme),
         ):
             ttk.Button(
-                scheme_btns, text=text, bootstyle=style, width=8, command=cmd,
-            ).pack(side="left", padx=(0, 8))
-        ttk.Label(
-            scheme_btns,
-            text="选中一行后操作；双击也可编辑",
-            bootstyle="secondary",
-        ).pack(side="right")
+                scheme_btns, text=text, bootstyle=style, width=7, command=cmd,
+            ).pack(side="left", padx=(0, 6))
 
         scheme_body = ttk.Frame(schemes_frm)
         scheme_body.pack(fill="both", expand=True)
@@ -577,17 +568,39 @@ class App:
         self.scheme_tree.bind("<Delete>", lambda _e: self._delete_selected_scheme())
         self.scheme_tree.bind("<Button-3>", self._on_scheme_tree_context_menu)
 
+        # 暂时不在前端展示构造特殊情况的方案列表
+        try:
+            self._plan_vpaned.remove(schemes_frm)
+        except tk.TclError:
+            pass
+
         # 绑定变更：每方案样例数或常规样例数变化时刷新总样例数显示
         self.count_var.trace_add("write", lambda *_: self._update_total_count_label())
         self.special_count_var.trace_add("write", lambda *_: self._on_per_scheme_samples_change())
 
         lower = ttk.Frame(self._plan_vpaned)
         self._plan_vpaned.add(lower, weight=2)
-        panes = ttk.Panedwindow(lower, orient="horizontal")
+        self._lower_paned = lower_paned = ttk.Panedwindow(lower, orient="vertical")
+        lower_paned.pack(fill="both", expand=True)
+
+        cons_edge_frm = ttk.Frame(lower_paned)
+        lower_paned.add(cons_edge_frm, weight=3)
+
+        panes = ttk.Panedwindow(cons_edge_frm, orient="horizontal")
         panes.pack(fill="both", expand=True)
 
-        cons_frm = ttk.Labelframe(panes, text="变量约束 constraints", padding=4)
+        cons_frm = ttk.Labelframe(panes, text="变量约束 constraints", padding=2)
         panes.add(cons_frm, weight=1)
+        cons_ops = ttk.Frame(cons_frm)
+        cons_ops.pack(fill="x", padx=2, pady=(0, 2))
+        for text, style, cmd in (
+            ("新增", "success-outline", self._add_constraint),
+            ("编辑", "info-outline", self._edit_constraint),
+            ("删除", "danger-outline", self._delete_constraint),
+        ):
+            ttk.Button(
+                cons_ops, text=text, bootstyle=style, width=7, command=cmd,
+            ).pack(side="left", padx=(0, 5))
         cols = ("name", "type", "lo", "hi", "decimals")
         self.cons_tree = ttk.Treeview(
             cons_frm, columns=cols, show="headings", height=4, bootstyle="info",
@@ -597,43 +610,78 @@ class App:
         self.cons_tree.heading("lo", text="最小值")
         self.cons_tree.heading("hi", text="最大值")
         self.cons_tree.heading("decimals", text="小数位")
-        self.cons_tree.column("name", width=90)
-        self.cons_tree.column("type", width=70)
-        self.cons_tree.column("lo", width=110)
-        self.cons_tree.column("hi", width=110)
-        self.cons_tree.column("decimals", width=60)
+        self.cons_tree.column("name", width=80)
+        self.cons_tree.column("type", width=60)
+        self.cons_tree.column("lo", width=90)
+        self.cons_tree.column("hi", width=90)
+        self.cons_tree.column("decimals", width=55)
         self.cons_tree.pack(side="left", fill="both", expand=True, padx=2, pady=2)
         cons_scroll = ttk.Scrollbar(cons_frm, orient="vertical", command=self.cons_tree.yview)
         cons_scroll.pack(side="right", fill="y")
         self.cons_tree.configure(yscrollcommand=cons_scroll.set)
+        self.cons_tree.bind("<Double-Button-1>", lambda _e: self._edit_constraint())
+        self.cons_tree.bind("<Delete>", lambda _e: self._delete_constraint())
+        self.cons_tree.bind("<Button-3>", self._on_cons_tree_context_menu)
 
-        edge_frm = ttk.Labelframe(panes, text="边界类型 edge_cases", padding=4)
+        edge_frm = ttk.Labelframe(panes, text="边界类型 edge_cases", padding=2)
         panes.add(edge_frm, weight=1)
         edge_ops = ttk.Frame(edge_frm)
         edge_ops.pack(fill="x", padx=2, pady=(0, 2))
-        ttk.Button(
-            edge_ops, text="删除选中", bootstyle="danger-outline", width=10,
-            command=self._delete_selected_edge,
-        ).pack(side="left")
-        ttk.Label(
-            edge_ops,
-            text="中文说明 · 建议约 5 个 · Delete 可删",
-            bootstyle="secondary",
-        ).pack(side="left", padx=8)
+        for text, style, cmd in (
+            ("新增", "success-outline", self._add_edge_case),
+            ("编辑", "info-outline", self._edit_edge_case),
+            ("删除选中", "danger-outline", self._delete_selected_edge),
+        ):
+            ttk.Button(
+                edge_ops, text=text, bootstyle=style, width=7, command=cmd,
+            ).pack(side="left", padx=(0, 5))
         self.edge_list = ttk.Treeview(
             edge_frm,
             columns=("zh", "id"),
             show="headings",
-            height=5,
+            height=4,
             bootstyle="info",
         )
         self.edge_list.heading("zh", text="说明")
         self.edge_list.heading("id", text="标识")
-        self.edge_list.column("zh", width=180, stretch=True)
-        self.edge_list.column("id", width=140, stretch=True)
+        self.edge_list.column("zh", width=160, stretch=True)
+        self.edge_list.column("id", width=120, stretch=True)
         self.edge_list.pack(fill="both", expand=True, padx=2, pady=2)
+        self.edge_list.bind("<Double-Button-1>", lambda _e: self._edit_edge_case())
         self.edge_list.bind("<Delete>", lambda _e: self._delete_selected_edge())
         self.edge_list.bind("<BackSpace>", lambda _e: self._delete_selected_edge())
+        self.edge_list.bind("<Button-3>", self._on_edge_tree_context_menu)
+
+        spec_frm = ttk.Labelframe(lower_paned, text="特殊约束 special_constraints", padding=2)
+        lower_paned.add(spec_frm, weight=2)
+        spec_ops = ttk.Frame(spec_frm)
+        spec_ops.pack(fill="x", padx=2, pady=(0, 2))
+        for text, style, cmd in (
+            ("新增", "success-outline", self._add_special_constraint),
+            ("编辑", "info-outline", self._edit_special_constraint),
+            ("删除", "danger-outline", self._delete_special_constraint),
+        ):
+            ttk.Button(
+                spec_ops, text=text, bootstyle=style, width=7, command=cmd,
+            ).pack(side="left", padx=(0, 5))
+        spec_body = ttk.Frame(spec_frm)
+        spec_body.pack(fill="both", expand=True)
+        self.spec_tree = ttk.Treeview(
+            spec_body,
+            columns=("constraint",),
+            show="headings",
+            height=3,
+            bootstyle="info",
+        )
+        self.spec_tree.heading("constraint", text="约束描述")
+        self.spec_tree.column("constraint", width=400, stretch=True)
+        self.spec_tree.pack(side="left", fill="both", expand=True, padx=2, pady=2)
+        spec_scroll = ttk.Scrollbar(spec_body, orient="vertical", command=self.spec_tree.yview)
+        spec_scroll.pack(side="right", fill="y")
+        self.spec_tree.configure(yscrollcommand=spec_scroll.set)
+        self.spec_tree.bind("<Double-Button-1>", lambda _e: self._edit_special_constraint())
+        self.spec_tree.bind("<Delete>", lambda _e: self._delete_special_constraint())
+        self.spec_tree.bind("<Button-3>", self._on_spec_tree_context_menu)
 
         self._plan_sash_inited = False
 
@@ -645,6 +693,13 @@ class App:
                 if h >= 180:
                     # 默认把约 60% 高度留给特殊方案表（仅首次）
                     self._plan_vpaned.sashpos(0, max(140, int(h * 0.60)))
+                    # 下层区域：变量约束/边界占约 65%，特殊约束占 35%
+                    try:
+                        lower_h = int(self._lower_paned.winfo_height())
+                        if lower_h >= 100:
+                            self._lower_paned.sashpos(0, max(60, int(lower_h * 0.65)))
+                    except tk.TclError:
+                        pass
                     self._plan_sash_inited = True
             except tk.TclError:
                 pass
@@ -1475,25 +1530,18 @@ class App:
         return n
 
     def _update_total_count_label(self):
-        """根据常规样例数与选中特殊方案刷新总样例数标签。"""
+        """根据常规样例数刷新总样例数标签（当前前端不展示特殊方案）。"""
         try:
             regular = int(self.count_var.get().strip() or "0")
         except ValueError:
             regular = 0
-        special = self._selected_special_count()
-        self.total_count_label.config(
-            text=f"特殊 {special} · 总样例数：{regular + special}"
-        )
+        self.total_count_label.config(text=f"总样例数：{regular}")
 
     def _on_per_scheme_samples_change(self):
-        """每方案样例数变更时，同步到各方案并刷新列表/总数。"""
-        try:
-            per = max(1, int(self.special_count_var.get().strip() or "1"))
-        except ValueError:
-            per = 5
-        for s in self.special_schemes:
-            s["samples_per_scheme"] = per
-        self._refresh_scheme_tree()
+        """每方案样例数变更时，同步到各方案并刷新列表/总数。
+
+        当前前端不展示特殊方案，仅刷新总数。
+        """
         self._update_total_count_label()
 
     def _scheme_mode_label(self, scheme: dict) -> str:
@@ -1834,7 +1882,7 @@ class App:
     def _get_special_desc(self) -> str:
         """读取特殊情况提示（优先多行文本控件）。"""
         self._flush_focus()
-        if hasattr(self, "special_desc_text"):
+        if getattr(self, "special_desc_text", None) is not None:
             try:
                 return self.special_desc_text.get("1.0", "end").strip()
             except tk.TclError:
@@ -1844,11 +1892,32 @@ class App:
     def _set_special_desc(self, text: str) -> None:
         text = text or ""
         self.special_desc_var.set(text)
-        if hasattr(self, "special_desc_text"):
+        if getattr(self, "special_desc_text", None) is not None:
             try:
                 self.special_desc_text.delete("1.0", "end")
                 if text:
                     self.special_desc_text.insert("1.0", text)
+            except tk.TclError:
+                pass
+
+    def _get_gen_user_hint(self) -> str:
+        """读取造数据用户提示词（优先多行文本控件）。"""
+        self._flush_focus()
+        if getattr(self, "gen_user_hint_text", None) is not None:
+            try:
+                return self.gen_user_hint_text.get("1.0", "end").strip()
+            except tk.TclError:
+                pass
+        return (self.gen_user_hint_var.get() or "").strip()
+
+    def _set_gen_user_hint(self, text: str) -> None:
+        text = text or ""
+        self.gen_user_hint_var.set(text)
+        if getattr(self, "gen_user_hint_text", None) is not None:
+            try:
+                self.gen_user_hint_text.delete("1.0", "end")
+                if text:
+                    self.gen_user_hint_text.insert("1.0", text)
             except tk.TclError:
                 pass
 
@@ -1865,12 +1934,16 @@ class App:
         self.special_count_var.set("1")
         self.time_limit_var.set("5000")
         self.memory_limit_var.set("1024")
+        self._set_gen_user_hint("")
         self._set_special_desc("")
         self.auto_discover_special_var.set(False)
         self._set_detected_ptype("")
         for i in self.cons_tree.get_children():
             self.cons_tree.delete(i)
         self._clear_edge_list_ui()
+        if hasattr(self, "spec_tree"):
+            for i in self.spec_tree.get_children():
+                self.spec_tree.delete(i)
         self._refresh_scheme_tree()
         self.plan_status.set("尚未生成方案 — 提交时将从「写 range」开始")
         self._update_total_count_label()
@@ -1924,11 +1997,410 @@ class App:
                 self.edge_list.delete(item)
             except tk.TclError:
                 pass
+        self._sync_edges_from_tree()
+
+    def _sync_edges_from_tree(self):
+        """把 edge_list 当前内容写回 range_data 并刷新状态。"""
         edges = self._collect_edges_from_ui()
+        if self.range_data is None:
+            self.range_data = {}
         if isinstance(self.range_data, dict):
             self.range_data["edge_cases"] = edges
         n = len(edges)
         self.plan_status.set(f"已更新边界类型：当前 {n} 种（提交将使用界面列表）")
+
+    def _selected_edge_iid(self):
+        sel = self.edge_list.selection()
+        return sel[0] if sel else None
+
+    def _on_edge_tree_context_menu(self, event):
+        """edge_cases 右键菜单。"""
+        item = self.edge_list.identify_row(event.y)
+        if item:
+            self.edge_list.selection_set(item)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="新增", command=self._add_edge_case)
+        menu.add_command(label="编辑", command=self._edit_edge_case)
+        menu.add_command(label="删除", command=self._delete_selected_edge)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _add_edge_case(self):
+        self._open_edge_editor(None)
+
+    def _edit_edge_case(self):
+        iid = self._selected_edge_iid()
+        if iid is None:
+            messagebox.showinfo("提示", "请先选中要编辑的边界类型")
+            return
+        self._open_edge_editor(iid)
+
+    def _open_edge_editor(self, iid: str | None):
+        """弹窗新增/编辑边界类型。"""
+        existing = None
+        if iid:
+            vals = self.edge_list.item(iid, "values") or ()
+            if len(vals) >= 2:
+                existing = {"zh": str(vals[0]), "id": str(vals[1])}
+            else:
+                existing = {"id": str(iid), "zh": _edge_case_zh(str(iid))}
+
+        win = tk.Toplevel(self.root)
+        win.title("编辑边界类型" if existing else "新增边界类型")
+        self.place_dialog(win, 420, 200, min_w=360, min_h=160, grab=True)
+
+        ttk.Label(win, text="英文标识（将作为 gen --type）：", font=("Segoe UI", 9, "bold")).pack(
+            anchor="w", padx=12, pady=(12, 2)
+        )
+        id_var = tk.StringVar(value=existing.get("id", "") if existing else "")
+        ttk.Entry(win, textvariable=id_var, width=40).pack(fill="x", padx=12, pady=2)
+
+        ttk.Label(win, text="中文说明（仅界面展示）：", font=("Segoe UI", 9, "bold")).pack(
+            anchor="w", padx=12, pady=(10, 2)
+        )
+        zh_var = tk.StringVar(value=existing.get("zh", "") if existing else "")
+        ttk.Entry(win, textvariable=zh_var, width=40).pack(fill="x", padx=12, pady=2)
+
+        btn_frm = ttk.Frame(win)
+        btn_frm.pack(fill="x", padx=12, pady=(16, 12))
+
+        def save():
+            eid = (id_var.get() or "").strip()
+            if not eid:
+                messagebox.showwarning("提示", "英文标识不能为空", parent=win)
+                return
+            # 英文标识建议不含空格，但允许保留原样
+            zh = (zh_var.get() or "").strip() or _edge_case_zh(eid)
+            safe_iid = eid.replace(" ", "_")
+            if iid is not None and iid != safe_iid:
+                try:
+                    self.edge_list.delete(iid)
+                except tk.TclError:
+                    pass
+            try:
+                self.edge_list.insert("", "end", iid=safe_iid, values=(zh, eid))
+            except tk.TclError:
+                # iid 冲突：删掉旧项再插入
+                try:
+                    self.edge_list.delete(safe_iid)
+                except tk.TclError:
+                    pass
+                self.edge_list.insert("", "end", iid=safe_iid, values=(zh, eid))
+            self._sync_edges_from_tree()
+            win.destroy()
+
+        ttk.Button(btn_frm, text="保存", bootstyle="success", command=save).pack(side="right", padx=(6, 0))
+        ttk.Button(btn_frm, text="取消", bootstyle="outline-secondary", command=win.destroy).pack(side="right")
+
+    def _selected_constraint_iid(self):
+        sel = self.cons_tree.selection()
+        return sel[0] if sel else None
+
+    def _on_cons_tree_context_menu(self, event):
+        """constraints 右键菜单。"""
+        item = self.cons_tree.identify_row(event.y)
+        if item:
+            self.cons_tree.selection_set(item)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="新增", command=self._add_constraint)
+        menu.add_command(label="编辑", command=self._edit_constraint)
+        menu.add_command(label="删除", command=self._delete_constraint)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _add_constraint(self):
+        self._open_constraint_editor(None)
+
+    def _edit_constraint(self):
+        iid = self._selected_constraint_iid()
+        if iid is None:
+            messagebox.showinfo("提示", "请先选中要编辑的变量约束")
+            return
+        self._open_constraint_editor(iid)
+
+    def _delete_constraint(self):
+        """删除选中的变量约束（可多选）。"""
+        sel = list(self.cons_tree.selection() or ())
+        if not sel:
+            messagebox.showinfo("提示", "请先选中要删除的变量约束")
+            return
+        for item in sel:
+            try:
+                self.cons_tree.delete(item)
+            except tk.TclError:
+                pass
+        self._sync_constraints_from_tree()
+
+    def _sync_constraint_row(self, iid: str, name: str, typ: str, lo, hi, dec: str):
+        """把一行约束写回 Treeview；iid 与 name 不一致时先删旧行。"""
+        safe_iid = str(name).replace(" ", "_")
+        if iid is not None and iid != safe_iid:
+            try:
+                self.cons_tree.delete(iid)
+            except tk.TclError:
+                pass
+        try:
+            self.cons_tree.insert("", "end", iid=safe_iid, values=(name, typ, lo, hi, dec))
+        except tk.TclError:
+            try:
+                self.cons_tree.delete(safe_iid)
+            except tk.TclError:
+                pass
+            self.cons_tree.insert("", "end", iid=safe_iid, values=(name, typ, lo, hi, dec))
+
+    def _sync_constraints_from_tree(self):
+        """把 cons_tree 当前内容写回 range_data.constraints。"""
+        cons = {}
+        for iid in self.cons_tree.get_children():
+            vals = self.cons_tree.item(iid, "values")
+            if len(vals) >= 5:
+                name, typ, lo, hi, dec = vals[0], vals[1], vals[2], vals[3], vals[4]
+            elif len(vals) >= 3:
+                name, lo, hi = vals[0], vals[1], vals[2]
+                typ, dec = "int", ""
+            else:
+                continue
+            typ_s = str(typ or "int").strip().lower() or "int"
+            try:
+                if typ_s == "double":
+                    lo_n = float(lo)
+                    hi_n = float(hi)
+                    if float(lo_n).is_integer():
+                        lo_n = int(lo_n)
+                    if float(hi_n).is_integer():
+                        hi_n = int(hi_n)
+                    entry = {"type": "double", "min": lo_n, "max": hi_n}
+                    try:
+                        entry["decimals"] = int(str(dec).strip() or "0")
+                    except (TypeError, ValueError):
+                        entry["decimals"] = 0
+                    cons[str(name)] = entry
+                else:
+                    entry = {"type": typ_s, "min": int(lo), "max": int(hi)}
+                    cons[str(name)] = entry
+            except (TypeError, ValueError):
+                continue
+        if self.range_data is None:
+            self.range_data = {}
+        if isinstance(self.range_data, dict):
+            self.range_data["constraints"] = cons
+        n = len(cons)
+        self.plan_status.set(f"已更新变量约束：当前 {n} 个（提交将使用界面列表）")
+
+    def _open_constraint_editor(self, iid: str | None):
+        """弹窗新增/编辑变量约束。"""
+        existing = None
+        if iid:
+            vals = self.cons_tree.item(iid, "values") or ()
+            if len(vals) >= 5:
+                existing = {
+                    "name": str(vals[0]),
+                    "type": str(vals[1]),
+                    "lo": str(vals[2]),
+                    "hi": str(vals[3]),
+                    "dec": str(vals[4]),
+                }
+
+        win = tk.Toplevel(self.root)
+        win.title("编辑变量约束" if existing else "新增变量约束")
+        self.place_dialog(win, 420, 320, min_w=360, min_h=280, grab=True)
+
+        ttk.Label(win, text="变量名：", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
+        name_var = tk.StringVar(value=existing.get("name", "") if existing else "")
+        ttk.Entry(win, textvariable=name_var, width=32).pack(fill="x", padx=12, pady=2)
+
+        ttk.Label(win, text="类型：", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
+        type_var = tk.StringVar(value=existing.get("type", "int") if existing else "int")
+        type_cb = ttk.Combobox(
+            win, textvariable=type_var,
+            values=["int", "long", "double", "string"],
+            state="readonly", width=30,
+        )
+        type_cb.pack(fill="x", padx=12, pady=2)
+
+        ttk.Label(win, text="最小值：", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
+        lo_var = tk.StringVar(value=existing.get("lo", "") if existing else "")
+        ttk.Entry(win, textvariable=lo_var, width=32).pack(fill="x", padx=12, pady=2)
+
+        ttk.Label(win, text="最大值：", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
+        hi_var = tk.StringVar(value=existing.get("hi", "") if existing else "")
+        ttk.Entry(win, textvariable=hi_var, width=32).pack(fill="x", padx=12, pady=2)
+
+        ttk.Label(win, text="小数位（仅 double）：", font=("Segoe UI", 9, "bold")).pack(
+            anchor="w", padx=12, pady=(10, 2)
+        )
+        dec_var = tk.StringVar(value=existing.get("dec", "") if existing else "")
+        dec_entry = ttk.Entry(win, textvariable=dec_var, width=32)
+        dec_entry.pack(fill="x", padx=12, pady=2)
+
+        def toggle_dec(*_):
+            state = "normal" if type_var.get() == "double" else "disabled"
+            dec_entry.configure(state=state)
+        type_var.trace_add("write", toggle_dec)
+        toggle_dec()
+
+        btn_frm = ttk.Frame(win)
+        btn_frm.pack(fill="x", padx=12, pady=(16, 12))
+
+        def save():
+            name = (name_var.get() or "").strip()
+            if not name:
+                messagebox.showwarning("提示", "变量名不能为空", parent=win)
+                return
+            typ = (type_var.get() or "int").strip().lower()
+            if typ not in ("int", "long", "double", "string"):
+                messagebox.showwarning("提示", "类型必须是 int / long / double / string 之一", parent=win)
+                return
+            lo = (lo_var.get() or "").strip()
+            hi = (hi_var.get() or "").strip()
+            if typ == "double":
+                try:
+                    float(lo)
+                    float(hi)
+                except ValueError:
+                    messagebox.showwarning("提示", "double 的最小值/最大值必须是数字", parent=win)
+                    return
+            elif typ == "string":
+                # string 表示长度上下界，按整数处理
+                try:
+                    int(lo)
+                    int(hi)
+                except ValueError:
+                    messagebox.showwarning("提示", "string 的长度上下界必须是整数", parent=win)
+                    return
+            else:
+                try:
+                    int(lo)
+                    int(hi)
+                except ValueError:
+                    messagebox.showwarning("提示", "int/long 的最小值/最大值必须是整数", parent=win)
+                    return
+            dec = ""
+            if typ == "double":
+                try:
+                    dec = int((dec_var.get() or "").strip() or "0")
+                    dec = str(max(0, dec))
+                except ValueError:
+                    messagebox.showwarning("提示", "小数位必须是非负整数", parent=win)
+                    return
+            self._sync_constraint_row(iid, name, typ, lo, hi, dec)
+            self._sync_constraints_from_tree()
+            win.destroy()
+
+        ttk.Button(btn_frm, text="保存", bootstyle="success", command=save).pack(side="right", padx=(6, 0))
+        ttk.Button(btn_frm, text="取消", bootstyle="outline-secondary", command=win.destroy).pack(side="right")
+
+    def _collect_special_constraints_from_ui(self) -> list[str]:
+        """从 spec_tree 读回特殊约束列表。"""
+        out: list[str] = []
+        for iid in self.spec_tree.get_children():
+            vals = self.spec_tree.item(iid, "values") or ()
+            text = str(vals[0]).strip() if vals else ""
+            if text and text not in out:
+                out.append(text)
+        return out
+
+    def _sync_special_constraints_from_tree(self):
+        """把 spec_tree 当前内容写回 range_data.special_constraints。"""
+        cons = self._collect_special_constraints_from_ui()
+        if self.range_data is None:
+            self.range_data = {}
+        if isinstance(self.range_data, dict):
+            self.range_data["special_constraints"] = cons
+        n = len(cons)
+        self.plan_status.set(f"已更新特殊约束：当前 {n} 条")
+
+    def _selected_special_constraint_iid(self):
+        sel = self.spec_tree.selection()
+        return sel[0] if sel else None
+
+    def _on_spec_tree_context_menu(self, event):
+        """special_constraints 右键菜单。"""
+        item = self.spec_tree.identify_row(event.y)
+        if item:
+            self.spec_tree.selection_set(item)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="新增", command=self._add_special_constraint)
+        menu.add_command(label="编辑", command=self._edit_special_constraint)
+        menu.add_command(label="删除", command=self._delete_special_constraint)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _add_special_constraint(self):
+        self._open_special_constraint_editor(None)
+
+    def _edit_special_constraint(self):
+        iid = self._selected_special_constraint_iid()
+        if iid is None:
+            messagebox.showinfo("提示", "请先选中要编辑的特殊约束")
+            return
+        self._open_special_constraint_editor(iid)
+
+    def _delete_special_constraint(self):
+        """删除选中的特殊约束（可多选）。"""
+        sel = list(self.spec_tree.selection() or ())
+        if not sel:
+            messagebox.showinfo("提示", "请先选中要删除的特殊约束")
+            return
+        for item in sel:
+            try:
+                self.spec_tree.delete(item)
+            except tk.TclError:
+                pass
+        self._sync_special_constraints_from_tree()
+
+    def _open_special_constraint_editor(self, iid: str | None):
+        """弹窗新增/编辑特殊约束。"""
+        existing = ""
+        if iid:
+            vals = self.spec_tree.item(iid, "values") or ()
+            existing = str(vals[0]).strip() if vals else ""
+
+        win = tk.Toplevel(self.root)
+        win.title("编辑特殊约束" if existing else "新增特殊约束")
+        self.place_dialog(win, 520, 200, min_w=420, min_h=160, grab=True)
+
+        ttk.Label(win, text="约束描述（如：数组 a 的元素之和固定为 S）：", font=("Segoe UI", 9, "bold")).pack(
+            anchor="w", padx=12, pady=(12, 2)
+        )
+        text_box = tk.Text(win, height=4, font=("Segoe UI", 10), wrap="word")
+        text_box.pack(fill="both", expand=True, padx=12, pady=2)
+        if existing:
+            text_box.insert("1.0", existing)
+
+        btn_frm = ttk.Frame(win)
+        btn_frm.pack(fill="x", padx=12, pady=(12, 12))
+
+        def save():
+            text = text_box.get("1.0", "end").strip()
+            if not text:
+                messagebox.showwarning("提示", "约束描述不能为空", parent=win)
+                return
+            safe_iid = f"sc_{hash(text) & 0x7FFFFFFF}"
+            if iid is not None and iid != safe_iid:
+                try:
+                    self.spec_tree.delete(iid)
+                except tk.TclError:
+                    pass
+            try:
+                self.spec_tree.insert("", "end", iid=safe_iid, values=(text,))
+            except tk.TclError:
+                try:
+                    self.spec_tree.delete(safe_iid)
+                except tk.TclError:
+                    pass
+                self.spec_tree.insert("", "end", iid=safe_iid, values=(text,))
+            self._sync_special_constraints_from_tree()
+            win.destroy()
+
+        ttk.Button(btn_frm, text="保存", bootstyle="success", command=save).pack(side="right", padx=(6, 0))
+        ttk.Button(btn_frm, text="取消", bootstyle="outline-secondary", command=win.destroy).pack(side="right")
 
     @staticmethod
     def _parse_positive_int(raw: str):
@@ -2041,32 +2513,37 @@ class App:
                 lo, hi = bounds[0], bounds[1]
             self.cons_tree.insert("", "end", values=(name, typ, lo, hi, dec))
         self._refresh_edge_list_ui(self.range_data["edge_cases"])
+        # 刷新特殊约束列表
+        for i in self.spec_tree.get_children():
+            self.spec_tree.delete(i)
+        for text in special_constraints:
+            safe_iid = f"sc_{hash(text) & 0x7FFFFFFF}"
+            try:
+                self.spec_tree.insert("", "end", iid=safe_iid, values=(text,))
+            except tk.TclError:
+                # 哈希冲突极罕见：略过重复
+                pass
         self._refresh_scheme_tree()
         self._update_total_count_label()
         type_s = f" · 题型 {ptype}" if ptype else ""
         total = self.range_data["count"]
-        special = self.range_data.get("special_samples_count", 0)
-        regular = total - special
-        n_sel = sum(1 for s in self.special_schemes if s.get("selected", True))
-        special_s = (
-            f" · 常规 {regular} + 特殊方案 {n_sel}× = {special} → 总 {total}"
-            if special or self.special_schemes
-            else ""
-        )
         limit_s = f" · 时限 {time_limit}ms · 内存 {memory_limit}MB"
         trim_note = ""
         if len(raw_edges) > len(edges):
             trim_note = f"（已从 {len(raw_edges)} 精简为 {len(edges)}，可再删）"
+        sc_n = len(special_constraints)
         self.plan_status.set(
-            f"已就绪：总 {total} 组{special_s}{limit_s} · "
+            f"已就绪：总 {total} 组{limit_s} · "
             f"{len(self.range_data['constraints'])} 个变量 · "
-            f"{len(self.range_data['edge_cases'])} 种边界{trim_note}{type_s} — 提交时将审核该方案（合理复用/不合理重写）"
+            f"{len(self.range_data['edge_cases'])} 种边界{trim_note} · "
+            f"{sc_n} 条特殊约束{type_s} — 提交时将审核该方案（合理复用/不合理重写）"
         )
 
     def collect_range_from_ui(self):
         """从可视化控件读回 dict；若无有效方案返回 None。
 
         UI 中 count_entry 是常规样例数，返回的 range.json 中 count 是总样例数。
+        当前前端不展示特殊样例功能，因此 count 仅含常规样例。
         """
         if self.range_data is None and not self.cons_tree.get_children():
             return None
@@ -2074,16 +2551,6 @@ class App:
             regular_count = int(self.count_var.get().strip() or "0")
         except ValueError:
             regular_count = 0
-        try:
-            per = max(1, int(self.special_count_var.get().strip() or "1"))
-        except ValueError:
-            per = 5
-        special_desc = self._get_special_desc()
-        for s in self.special_schemes:
-            s["samples_per_scheme"] = per
-            mode = str(s.get("construct_mode") or "build").strip().lower()
-            s["construct_mode"] = "mutate" if mode == "mutate" else "build"
-        special_count = self._selected_special_count()
         cons = {}
         for iid in self.cons_tree.get_children():
             vals = self.cons_tree.item(iid, "values")
@@ -2115,10 +2582,9 @@ class App:
             except (TypeError, ValueError):
                 continue
         edges = self._collect_edges_from_ui()
-        total_count = regular_count + special_count
-        if total_count <= 0 or not cons:
+        if regular_count <= 0 or not cons:
             return None
-        out = {"count": total_count, "constraints": cons, "edge_cases": edges}
+        out = {"count": regular_count, "constraints": cons, "edge_cases": edges}
         time_limit = self._parse_positive_int(self.time_limit_var.get())
         memory_limit = self._parse_positive_int(self.memory_limit_var.get())
         if time_limit is None and isinstance(self.range_data, dict):
@@ -2127,24 +2593,10 @@ class App:
             memory_limit = self._parse_positive_int(str(self.range_data.get("memory_limit_mb") or ""))
         out["time_limit_ms"] = time_limit if time_limit is not None else 5000
         out["memory_limit_mb"] = memory_limit if memory_limit is not None else 1024
-        if isinstance(self.range_data, dict):
-            sc = [
-                str(x).strip()
-                for x in (self.range_data.get("special_constraints") or [])
-                if str(x).strip()
-            ]
-            if sc:
-                out["special_constraints"] = sc
-        if special_desc or self.special_schemes:
-            # 有方案但输入框为空时保留自动挖掘标记，避免丢 special 启用状态
-            if special_desc:
-                out["special_samples_desc"] = special_desc
-            elif self.auto_discover_special_var.get() or self.special_schemes:
-                out["special_samples_desc"] = "（自动挖掘特殊方案）"
-            out["special_samples_count"] = special_count
-            out["special_schemes"] = [dict(s) for s in self.special_schemes]
-        if self.auto_discover_special_var.get():
-            out["auto_discover_special"] = True
+        sc = self._collect_special_constraints_from_ui()
+        if sc:
+            out["special_constraints"] = sc
+        # 前端暂时不展示特殊样例功能：collect_range_from_ui 不输出 special 相关字段
         # 题型只来自 LLM 已写入的 range_data，不用界面下拉覆盖
         if isinstance(self.range_data, dict) and self.range_data.get("problem_type"):
             out["problem_type"] = self.range_data["problem_type"]
@@ -2166,8 +2618,8 @@ class App:
             special_count = int(self.special_count_var.get().strip() or "1")
         except ValueError:
             special_count = 1
-        special_desc = self._get_special_desc()
-        auto_disc = bool(self.auto_discover_special_var.get())
+        gen_user_hint = self._get_gen_user_hint()
+        # 前端暂时不使用构造特殊情况功能：固定不触发特殊样例
         body = {
             "problem_statement": stmt,
             "data_range_desc": rng,
@@ -2175,17 +2627,16 @@ class App:
             "problem_type": "",
             "std_code": self.std_code.get("1.0", "end").strip(),
             "lang": self.lang.get(),
+            "gen_user_hint": gen_user_hint,
             "special_samples_count": special_count,
-            "special_samples_desc": special_desc,
-            "auto_discover_special": auto_disc,
+            "special_samples_desc": "",
+            "auto_discover_special": False,
         }
         self.btn_propose.config(state="disabled")
-        if special_desc:
-            phase = "range + 按提示挖掘特殊方案"
-        elif auto_disc:
-            phase = "range + 自动挖掘特殊方案"
+        if gen_user_hint:
+            phase = "range + 用户提示词"
         else:
-            phase = "仅 range（未填特殊提示且未开自动挖掘）"
+            phase = "仅 range"
         self.status.set(f"正在用大模型生成数据方案（{phase}）…")
         threading.Thread(target=self._propose_worker, args=(body,), daemon=True).start()
 
@@ -2204,29 +2655,13 @@ class App:
             schemes = payload.get("special_schemes") or rj.get("special_schemes") or []
             if not isinstance(schemes, list):
                 schemes = []
-            hint = (body.get("special_samples_desc") or "").strip()
-            n_sch = len(schemes)
             self.root_after(
                 lambda rj=rj, ptype=ptype, schemes=schemes: self.apply_range_plan(rj, ptype, schemes)
             )
-            msg = "数据方案已生成 — 可在「5. 数据方案」查看/勾选特殊方案，再点提交生成"
+            msg = "数据方案已生成 — 可在「5. 数据方案」查看/调整约束，再点提交生成"
             if ptype:
-                msg = f"数据方案已生成（题型={ptype}"
-                if n_sch:
-                    msg += f"，特殊方案 {n_sch} 条"
-                elif hint:
-                    msg += "，特殊方案由本地提示回退补全"
-                msg += "）— 勾选后提交生成"
+                msg = f"数据方案已生成（题型={ptype}）— 确认后提交生成"
             self.root_after(lambda m=msg: self.status.set(m))
-            if hint and n_sch == 0:
-                self.root_after(
-                    lambda: messagebox.showwarning(
-                        "特殊方案",
-                        "服务端未返回特殊方案列表，已根据你的提示自动补了 1 条。\n"
-                        "可点「模式」切换 mutate/build，或再点「生成方案」。\n"
-                        "若持续为空，请确认后端已重启到最新代码。",
-                    )
-                )
         except Exception as e:
             self.root_after(lambda: messagebox.showerror("生成方案失败", str(e)))
             self.root_after(lambda: self.status.set(f"生成方案失败: {e}"))
@@ -2260,8 +2695,8 @@ class App:
             per_scheme = int(self.special_count_var.get().strip() or "1")
         except ValueError:
             per_scheme = 1
-        special_desc = self._get_special_desc()
-        auto_disc = bool(self.auto_discover_special_var.get())
+        gen_user_hint = self._get_gen_user_hint()
+        # 前端暂时不使用构造特殊情况功能：固定不触发特殊样例
         body = {
             "std_code": std,
             "lang": self.lang.get(),
@@ -2271,16 +2706,18 @@ class App:
             "output_desc": out,
             "special_judge": self.special_judge_var.get(),
             "builtin_checker": bc,
+            "gen_user_hint": gen_user_hint,
             "special_samples_count": per_scheme,
-            "special_samples_desc": special_desc,
-            "auto_discover_special": auto_disc,
+            "special_samples_desc": "",
+            "auto_discover_special": False,
         }
         if plan:
             # range_json 内可保留 LLM 已判题型，供 Range 审核；顶层 problem_type 仍为空
             body["range_json"] = plan
-            body["special_samples_count"] = int(plan.get("special_samples_count") or per_scheme)
-            if plan.get("auto_discover_special"):
-                body["auto_discover_special"] = True
+            # 不传 special 相关字段，避免触发已隐藏的特殊样例流程
+            plan.pop("special_samples_desc", None)
+            plan.pop("special_schemes", None)
+            plan.pop("auto_discover_special", None)
             if ptype:
                 self._set_detected_ptype(ptype)
         # 历史 Job 加载时已选定的复用意图
@@ -3033,14 +3470,11 @@ class App:
             return
 
         try:
-            # 必须在项目根目录启动，保证相对/绝对 jobs 路径一致（勿用 gui/ 作 cwd）
-            _root = Path(__file__).resolve().parent.parent
-            cmd = [
-                sys.executable, "-m", "uvicorn", "server.app:app",
-                "--host", _SERVER_HOST, "--port", str(_SERVER_PORT),
-                "--no-access-log",
-                "--log-level", "warning",
-            ]
+            # 在数据目录启动，保证 .env / jobs 与安装位置一致（勿用 gui/ 作 cwd）
+            from utils.runtime_paths import server_launch_command, user_root
+
+            _root = user_root()
+            cmd = server_launch_command(_SERVER_HOST, _SERVER_PORT)
             self.server_proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -3463,6 +3897,7 @@ class App:
             "special_judge": bool(self.special_judge_var.get()),
             # 工作区存英文 id（与 API 一致）；空/无 存「无」便于旧逻辑兼容
             "builtin_checker": _builtin_checker_id_from_label(self.builtin_checker.get()) or "无",
+            "gen_user_hint": self._get_gen_user_hint(),
             "last_job_id": self.job_id or "",
             "range_plan": self.collect_range_from_ui(),
         })
@@ -3492,6 +3927,7 @@ class App:
         self._set_text_widget(self.statement, ws.get("statement") or "")
         self._set_text_widget(self.range_desc, ws.get("input_desc") or "")
         self._set_text_widget(self.output_desc, ws.get("output_desc") or "")
+        self._set_gen_user_hint(ws.get("gen_user_hint") or "")
         lang = (ws.get("lang") or "cpp").strip().lower()
         if lang in LANGS:
             self.lang.set(lang)

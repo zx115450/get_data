@@ -8,9 +8,11 @@ from agent.core import run as agent_run
 from agent.llm import chat_text
 from agent.tools import BUILTIN_CHECKERS, use_builtin_checker
 from storage import job_store
+from agent.prompts.stages import (
+    CHECKER_PLAN_SECTION_LINE_CAPS,
+    sections_over_line_cap,
+)
 from runners.prompts import (
-    CHECKER_PLAN_SOFT_MAX_CHARS,
-    CHECKER_PLAN_TARGET_CHARS,
     build_batch_fixer_task,
     build_checker_coder_task,
     build_checker_planner_user,
@@ -130,7 +132,10 @@ def run_batch_failure_fix(
             system_prompt=(
                 prompts.build_special_fixer_prompt()
                 if use_special_fixer
-                else prompts.build_gen_fixer_prompt()
+                else prompts.build_gen_fixer_prompt(
+                    None,
+                    "\n".join((f.get("error") or "")[:400] for f in failures[:8]),
+                )
             ),
             tool_schemas=(
                 BATCH_SPECIAL_FIXER_TOOL_SCHEMAS
@@ -231,12 +236,8 @@ def run_checker(
                 job_store.add_progress(job, "【Checker Plan】首次不完整，补一次")
                 retry_prompt = (
                     f"{user_prompt}\n\n"
-                    "【上一次计划被判定为不完整】请严格按 7 个小节重写，保持简短"
-                    f"（目标约 {CHECKER_PLAN_TARGET_CHARS} 字）：\n"
-                    "1. 判定类型 2. 模板选型（写死一个名）3. 读入顺序 "
-                    "4. 合法条件清单 5. 与 ans 的关系 "
-                    "6. 实现思路（含复杂度预算：O(...) · N=… · 预计≤1s）"
-                    "7. 错误码与自检"
+                    "【上次计划不完整】请按系统提示重写：7 个小节都要有，"
+                    "每节不超过行数上限，把决策写死。第 6 节必须含一行复杂度预算。"
                 )
                 try:
                     plan_text = chat_text(system_prompt, retry_prompt, temperature=0.3)
@@ -245,15 +246,16 @@ def run_checker(
                         job, f"【Checker Plan】补写失败: {type(e).__name__}: {e}",
                     )
 
-            if plan_text and len(plan_text) > CHECKER_PLAN_SOFT_MAX_CHARS:
-                job_store.add_progress(
-                    job,
-                    f"【Checker Plan】过长 ({len(plan_text)}>{CHECKER_PLAN_SOFT_MAX_CHARS})，压缩一次",
+            over_sections = sections_over_line_cap(plan_text, CHECKER_PLAN_SECTION_LINE_CAPS)
+            if over_sections:
+                detail = "、".join(
+                    f"第 {n} 节>{CHECKER_PLAN_SECTION_LINE_CAPS[n]} 行" for n in over_sections
                 )
+                job_store.add_progress(job, f"【Checker Plan】超行（{detail}），压缩一次")
                 compress_prompt = (
-                    "请压缩下面的 checker_plan，保留全部 7 节、模板名、合法条件清单、"
-                    "实现思路步骤与「复杂度预算」一行，"
-                    f"约 {CHECKER_PLAN_TARGET_CHARS} 字以内。只输出压缩后的计划。\n\n"
+                    f"【计划超行】{detail}。\n"
+                    "只把超行的节压到系统提示的行数上限内，保留模板名、合法条件和复杂度预算。"
+                    "不要用总字数删掉必写决策。只输出 Markdown 计划。\n\n"
                     f"【原计划】\n{plan_text}"
                 )
                 try:
@@ -287,6 +289,7 @@ def run_checker(
             checker_task = build_checker_coder_task(
                 stmt_plain, range_plain, output_plain, std_for_prompt, produced,
                 failure_context=resume_failure_block,
+                plan_text=plan_text,
             )
             checker_summary = agent_run(
                 checker_task,

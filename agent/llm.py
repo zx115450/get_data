@@ -16,6 +16,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from dotenv import load_dotenv
@@ -28,8 +29,9 @@ from openai import (
 )
 
 from config.settings import get_settings
+from utils.runtime_paths import env_file
 
-load_dotenv()
+load_dotenv(env_file())
 
 
 class TokenBudgetExceeded(RuntimeError):
@@ -155,13 +157,8 @@ def _notify_usage() -> None:
             pass
 
 
-def _openai_client(prefix: str = "") -> OpenAI:
-    """根据 Settings / 环境变量创建 OpenAI 兼容客户端。
-
-    prefix 为空时读取 LLM_API_KEY / LLM_BASE_URL；
-    prefix 为 EMBEDDING_ 时读取 EMBEDDING_API_KEY / EMBEDDING_BASE_URL。
-    如果带 prefix 的变量未设置，则回退到不带 prefix 的变量（向后兼容）。
-    """
+def _resolve_client_creds(prefix: str) -> tuple[str, str | None]:
+    """解析 (api_key, base_url)；逻辑与旧 _openai_client 一致，但可 hash 供缓存。"""
     s = get_settings()
     if prefix == "EMBEDDING_":
         key = (s.embedding_api_key or "").strip()
@@ -179,7 +176,28 @@ def _openai_client(prefix: str = "") -> OpenAI:
         if not key and prefix:
             key = os.getenv("LLM_API_KEY", "")
             base = os.getenv("LLM_BASE_URL") or None
+    return key, base
+
+
+@lru_cache(maxsize=4)
+def _cached_openai_client(prefix: str, key: str, base: str | None) -> OpenAI:
+    """按 (prefix, key, base) 缓存 OpenAI 客户端，复用 httpx 连接池与 TLS 会话。
+
+    key 作为 cache key 的一部分：换 key/base 时自动建新 client，旧 client 留在 cache 里
+    直到 maxsize 淘汰（最多 4 个，足够 chat/embedding + 切换 key 场景）。
+    """
     return OpenAI(api_key=key or "missing", base_url=base)
+
+
+def _openai_client(prefix: str = "") -> OpenAI:
+    """根据 Settings / 环境变量创建（并缓存）OpenAI 兼容客户端。
+
+    prefix 为空时读取 LLM_API_KEY / LLM_BASE_URL；
+    prefix 为 EMBEDDING_ 时读取 EMBEDDING_API_KEY / EMBEDDING_BASE_URL。
+    如果带 prefix 的变量未设置，则回退到不带 prefix 的变量（向后兼容）。
+    """
+    key, base = _resolve_client_creds(prefix)
+    return _cached_openai_client(prefix, key, base)
 
 
 def _chat_client() -> OpenAI:
@@ -441,23 +459,21 @@ def compact_messages(messages: list[dict]) -> list[dict]:
         msg["tool_calls"] = new_tcs
 
     # 3. 处理 tool 结果：按工具类型定额截断
+    # 先建一次 tool_call_id -> name 索引（O(n)），避免每个 tool 消息都反向扫一遍 messages（O(n²)）
+    tc_id_to_name: dict[str, str] = {}
+    for msg in messages:
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                tc_id = tc.get("id")
+                if tc_id:
+                    tc_id_to_name[tc_id] = (tc.get("function") or {}).get("name", "")
     for msg in messages:
         if msg.get("role") != "tool":
             continue
         c = msg.get("content") or ""
-        # 从相邻 assistant tool_calls 推断工具名；找不到则用默认
-        name = ""
-        # 简单推断：tool_call_id 匹配上一个 assistant 消息
+        # 从索引查工具名；找不到则用默认限额
         tc_id = msg.get("tool_call_id")
-        if tc_id:
-            for prev in reversed(messages):
-                if prev.get("role") == "assistant" and prev.get("tool_calls"):
-                    for tc in prev["tool_calls"]:
-                        if tc.get("id") == tc_id:
-                            name = (tc.get("function") or {}).get("name", "")
-                            break
-                    if name:
-                        break
+        name = tc_id_to_name.get(tc_id, "") if tc_id else ""
         limit = _TOOL_RESULT_LIMITS.get(name, _DEFAULT_TOOL_RESULT_LIMIT)
         if limit > 0 and len(c) > limit:
             msg["content"] = _truncate(c, limit)
@@ -494,8 +510,9 @@ def chat(messages: list[dict], tool_schemas: list[dict]) -> list[Action]:
     if mt is not None:
         create_kwargs["max_tokens"] = mt
 
+    client = _chat_client()
     resp = _create_with_retry(
-        lambda: _chat_client().chat.completions.create(**create_kwargs),
+        lambda: client.chat.completions.create(**create_kwargs),
         label="chat",
     )
 
@@ -640,8 +657,9 @@ def chat_text(system: str, user: str, temperature: float = 0.3) -> str:
     mt = _max_tokens()
     if mt is not None:
         create_kwargs["max_tokens"] = mt
+    client = _chat_client()
     resp = _create_with_retry(
-        lambda: _chat_client().chat.completions.create(**create_kwargs),
+        lambda: client.chat.completions.create(**create_kwargs),
         label="chat_text",
     )
     _current_usage().add_chat(getattr(resp, "usage", None))
@@ -661,9 +679,10 @@ def embed_text(text: str) -> list[float]:
     if len(text) > 8000:
         text = text[:4000] + "\n...[truncated]...\n" + text[-2000:]
     model = _embedding_model()
+    client = _embedding_client()
     try:
         resp = _create_with_retry(
-            lambda: _embedding_client().embeddings.create(model=model, input=text),
+            lambda: client.embeddings.create(model=model, input=text),
             label="embed",
         )
     except Exception as e:

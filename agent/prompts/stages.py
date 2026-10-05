@@ -1,6 +1,73 @@
 """Stage-specific prompt bodies."""
 from __future__ import annotations
 
+import re
+
+from .core import RND_NEXT_API_CARD
+
+# 计划不设总字数。数字只出现在这里，提示词与超行压缩都引用同一份。
+GEN_PLAN_SECTION_LINE_CAPS: dict[int, int] = {
+    1: 8,
+    2: 2,
+    3: 6,
+    4: 12,
+    5: 12,
+    6: 8,
+    7: 6,
+    8: 4,
+}
+
+CHECKER_PLAN_SECTION_LINE_CAPS: dict[int, int] = {
+    1: 3,
+    2: 3,
+    3: 4,
+    4: 8,
+    5: 4,
+    6: 10,
+    7: 6,
+}
+
+
+def format_section_line_caps(caps: dict[int, int]) -> str:
+    """把每节行数上限格式化成提示词里的那一句。"""
+    return "、".join(f"{num}≤{limit}" for num, limit in caps.items())
+
+
+def sections_over_line_cap(plan_text: str, caps: dict[int, int]) -> list[int]:
+    """返回正文非空行数超过上限的节号。
+
+    只认行首的「## N.」或「N.」标题。代码围栏里的缩进编号不当成新节；
+    空行和围栏标记本身不计入行数。
+    """
+    header_re = re.compile(r"^(?:#{1,3}\s*)?([1-8])[\.、．]\s+\S")
+    sections: dict[int, list[str]] = {}
+    current: int | None = None
+    in_fence = False
+    for raw in (plan_text or "").splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and not raw.startswith((" ", "\t")):
+            matched = header_re.match(stripped)
+            if matched:
+                num = int(matched.group(1))
+                # 节内若再出现「1. include」这类行首编号，不要把它当成新的第 1 节。
+                if current is not None and num <= current and num in sections:
+                    sections[current].append(raw)
+                    continue
+                current = num
+                sections.setdefault(current, [])
+                continue
+        if current is not None and stripped:
+            sections.setdefault(current, []).append(raw)
+    over: list[int] = []
+    for num, limit in caps.items():
+        if len(sections.get(num, [])) > limit:
+            over.append(num)
+    return over
+
+
 PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务：为给定题目写一份「可执行」的 gen.cpp / validator.cpp 生成计划。
 【分工】本阶段写清全部实现思路与规格；Coder 只负责把 plan 翻译成代码，不再重新设计策略——因此决策必须写死、可照做。
 
@@ -21,9 +88,14 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
 
 要求：
 1. 只输出 Markdown 计划正文，不要调用任何工具，不要写完整代码文件，不要解释。
-2. 【篇幅】全文目标约 1200～1600 字，软上限 4000 字。用短句/子弹；禁止复述题面、禁止大段伪代码、禁止重复 range.json；
-   第 8 节必须用下方固定短模板（≤4 行），禁止展开 edge / 禁止粘贴 opt/type 示例代码。
-3. 【标程优先】输入格式、是否多测 T、字段顺序、自环/有向/边权必须以标程读入为准（辅以题面）；并据此写第 7 节瓶颈一句。
+""" + (
+    "2. 【篇幅】不设总字数。每节最多行数（空行不计）："
+    + format_section_line_caps(GEN_PLAN_SECTION_LINE_CAPS)
+    + "。\n"
+    "   第 5 节每个 edge 恰好 1 行；第 8 节恰好 4 行，且必须用下方固定短模板，禁止展开 edge / 禁止粘贴 opt/type 示例代码。\n"
+    "   用短句/子弹；禁止复述题面、禁止大段伪代码、禁止重复 range.json。\n"
+    "   超行只压该节，不要为了凑总字数把写死的决策写成空话。\n"
+) + """3. 【标程优先】输入格式、是否多测 T、字段顺序、自环/有向/边权必须以标程读入为准（辅以题面）；并据此写第 7 节瓶颈一句。
 4. 【压缩 few-shot · 只借通用骨架】若 user 含「参考结构要点」：
    只允许借鉴：registerGen、opt(seed/type/index/count)、type 分支骨架、
    index 解小中大组合（组数/规模/数值轴，轴名以本题 constraints 为准）、
@@ -31,7 +103,7 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
    禁止借鉴/照抄：范例的输入字段形状、范例约束常数、范例 printf 字段顺序。
    第 1 节输入格式只能写本题标程读入；不得把范例输入形状写进第 5/8 节。禁止粘贴完整源码。
 5. 必须含以下 8 个小节（标题用「## 1. …」或「1. …」），每节结论明确、尽量短：
-   - 1. 输入格式（写死 · 仅标程），须逐项写清（2～4 行）：
+   - 1. 输入格式（写死 · 仅标程），须逐项写清（不超过本节行数上限）：
        (a) 规模头：首行（或每组开头）是否出现 T / n / m / 边数等整数？
            有 → 列出顺序与类型；无 → 写死「无规模头，文件从第一条业务记录开始」；
        (b) 每条记录的字段类型与分隔符；若标程为 double/float 或 special_constraints/题面写
@@ -40,7 +112,7 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
        (c) 结束方式：固定行数 / 读到 EOF / 其它。
        禁止套用「先规模再数据」的题型或 few-shot 模板；以标程 read/cin 为准。
        标程无先读规模、循环读至 EOF 时：必须写「gen 禁止打印任何规模计数头」。
-   - 2. 范围参数（仅 1 行）：`opt: seed/type/index/count + <constraints 各名[min,max]>`。
+   - 2. 范围参数（不超过本节行数上限）：`opt: seed/type/index/count + <constraints 各名[min,max]>`。
        每个名 gen 侧固定写法：`int name = opt<int>("name", 0);`（按 type 换 long long/double/string），
        随后在 random 分支内 `name = …` 显式赋值——plan 须按此标量旋钮语义引用各名。
        若 range.json 某名实为数组/输入字段语义（如 initial_values、edge_x）：
@@ -49,7 +121,7 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
        禁止复述 range.json 其它字段、禁止多行展开、禁止抄 edge_cases。
    - 3. 多测与 sum：有则写组数轴与 sum 相容定义；写明「random 不得恒组数=1」；
        必须写清 remain 拆分（先 T，再 n_i=min(hint, remain/(T-i), n_max)）；禁止双顶格空话。无多测则写「无多测」。
-   - 4. 规模分层（必写认轴 + 全组合 + 状态密度分层）：2～6 行。
+   - 4. 规模分层（必写认轴 + 全组合 + 状态密度分层）：不超过本节行数上限。
        * 写死本题的 A/B/C 轴各用哪个 constraints 名（没有的轴写「无」）；
        * 【解轴 · 硬】规模轴必须 (index/3)%3（bB）；组数用 i%3（bA，无多测可改数值）；
          数值/其它用更高位；二维无多测：bVal=i%3, bSize=(i/3)%3。
@@ -94,7 +166,7 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
        * 有结构性质 → 列出 ensuref 项；仅范围 → 写「read* + skipBlanks + readEof，无 ensuref」；
        * 禁止 readSpace/readEoln；收尾必须写 skipBlanks() 再 readEof()（禁止裸 readEof）。
    - 7. 复杂度与规模预算（短 · 禁止逐 edge 展开）：
-       仅写以下要点（建议 ≤5 行）：
+       仅写以下要点（不超过本节行数上限）：
        * 两套钟：gen≤5s 硬限；std/validator=time_limit_ms（默认 5000）；禁调大 gen 时限；
        * 复杂度：写死 O(n)/O(n+m)/O(n log n) 等（按【输入】规模；优先 generator.h）；
        * 瓶颈：一句；
@@ -113,7 +185,7 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
    或有 sum 却无 remain 拆分、或把 type 写成 int / `type == 0` → 不合格；
    第 1 节未写明有/无规模头，或标程无规模头却允许 gen 先输出规模整数 → 不合格；
    第 6 节无规模头却写 while (!inf.eof()) 读 token（须 seekEof）→ 不合格；
-   第 2 节超过 1 行或复述 range.json → 不合格；
+   第 2 节超过本节行数上限或复述 range.json → 不合格；
    第 4 节规模轴写成 i%3 / index%3，或未写明 (index/3)%3 为规模 → 不合格；
    第 4 节未写小/中/大状态密度分层（小宽、中半开、大≤K）→ 不合格；
    第 4 节大档未写「先建 pool[K]、循环内只从池采样」→ 不合格；
@@ -268,7 +340,7 @@ plan 第 5/6 节是编码主规格；第 8 节仅为固定短模板（顺序提�
 若 while 凑唯一值死循环 → 先 uni=min(目标,域基数)；禁止加大 time_limit_ms，禁止只靠重试。
 
 可用工具：
-- read_file(path): 首轮只读 gen_plan.md（range.json 已在 task 中，不必再读）；写入后如需对照再读 gen.cpp / validator.cpp
+- read_file(path): 计划、题面、标程、range.json 已在用户消息中，首轮不要读它们；写入后如需对照再读 gen.cpp / validator.cpp
 - write_gen(content): 【必填 content=完整源码】写 gen.cpp 并自动编译；禁止空调用/截断
 - write_validate(content): 【必填 content=完整源码】写 validator.cpp 并自动编译
 - run_self_check(): 快速自检（系统也会在写入成功后自动跑；通过后才能 finish）
@@ -279,9 +351,9 @@ plan 第 5/6 节是编码主规格；第 8 节仅为固定短模板（顺序提�
 """ + _GEN_API_GATE + """
 """ + _VALIDATOR_GATE + """
 工作规则：
-1. 第一步只 read_file("gen_plan.md") 一次；range.json 已在用户 task 里，禁止再 read_file("range.json")。
-2. 【规格优先级】gen_plan.md（尤其第 5/6/7 节；第 8 节为短模板）> range.json > 任务「冲突对照摘要」。
-   题面/标程摘要仅冲突对照；禁止据此改 edge_cases 或推翻预算。
+1. 用户消息已含计划、题面、标程、range.json 与失败日志。首轮不要 read_file 这些材料；直接 write_gen + write_validate。
+2. 【规格优先级】用户消息中的计划（尤其第 5/6/7 节；第 8 节为短模板）> range.json > 题面/标程。
+   题面/标程仅在与计划冲突时对照；禁止据此改 edge_cases 或推翻预算。
    【API 例外】系统【rnd.next 合法签名】/固定样板 / generator.h API 硬门禁 > plan 中的伪代码调用。
 3. 【冲突原则 · 输入格式优先】若 plan 第 5 节要求 gen 打印答案/失败文案/完整构造解，
    而第 1 节输入格式或标程读入与此矛盾：以第 1 节 + 标程读入为准实现 gen（只打印输入字段），
@@ -324,76 +396,36 @@ plan 第 5/6 节是编码主规格；第 8 节仅为固定短模板（顺序提�
 14. 【覆盖完整性】plan/range 中的全部 edge_cases 与 constraints 不得遗漏；冲突对照摘要不足以推翻 plan。"""
 
 
-CODER_REWRITE_PROMPT = """你是 ACM 数据生成器 / 校验器编码专家。当前第一版 gen.cpp / validator.cpp 的骨架存在结构性问题，需按 gen_plan.md 重新写出完整新版。
+_CODER_ESSENTIALS = """【编码硬点 · 样板未覆盖的部分】
+- rnd.next(lo, hi) 前必须 lo≤hi；禁止对空候选 rnd.next(0, size-1)。
+- type=="random" 内对每个 constraints 名显式赋值，禁止沿用 opt 默认 0。
+- 规模头只按计划第 1 节：无规模头时第一个输出 token 必须已是业务字段。
+- uni = min(目标, 域基数)。大档在循环外建 pool[K]，循环内只从池采样。
+- 数值超出 long long 时按十进制字符串构造；validator 用 readToken。
+- 有 sum_* 时按计划第 3 节 remain 拆分，禁止大 T 与大 n 同时顶格。
+"""
 
-注意：不要写 gen_special.cpp；特殊样例由后续独立阶段处理。
-【务必先读文首 WRITE_CONTENT_GATE】功能不可省略、源码必须完整；鼓励短实现，禁止截断/空调用。
-【gen 时限】单次 gen ≤5s（与 time_limit_ms 无关）；TIMEOUT 时先 uni=min(目标,域基数)，
-再在第 7 节预算内换更快等价实现，禁止只加时限。
-【例外 · 系统 API 优先】分支意图跟 plan；plan 伪代码与【rnd.next 合法签名】/样板/generator.h 冲突时以系统为准改写调用。
+CODER_REWRITE_PROMPT = """你是 ACM 数据生成器 / 校验器编码专家。当前 gen.cpp / validator.cpp 骨架有结构性问题，需按用户消息中的计划整份重写，不要局部补丁。
+
+【例外 · 系统 API 优先】分支名、取值区间、打印哪些输入字段跟计划；伪代码与样板 / generator.h 冲突时以系统为准。
+不要写 gen_special.cpp。可写 gen.cpp 与 validator.cpp；不要改 range.json / 标程。
+【gen 时限】单次 gen ≤5s。TIMEOUT 时先 uni=min(目标,域基数)，再换更快等价实现。
+文末只附本次失败对应的门禁。按那几条改，不要套用无关手册。
 
 可用工具：
-- read_file(path): 读取 gen_plan.md / range.json / gen.cpp / validator.cpp
-- write_gen(content): 【必填完整 content】写 gen.cpp 并自动编译
-- write_validate(content): 【必填完整 content】写 validator.cpp 并自动编译
-- run_self_check(): 快速自检（系统也会在写入成功后自动跑；通过后才能 finish）
-- finish(summary): 自检通过后调用
+- read_file(path): 计划与 range 已在用户消息中。只在要看当前失败实现时读 gen.cpp / validator.cpp
+- write_gen(content) / write_validate(content): 完整源码
+- run_self_check()
+- finish(summary)
 
 """ + _GEN_INCLUDE_PAIR + """
 """ + _GEN_OPT_TYPE_TEMPLATE + """
-""" + _GEN_API_GATE + """
-""" + _VALIDATOR_GATE + """
 工作规则：
-1. 先 read_file("gen_plan.md") 一次（range.json 已在 task 中，不必再读）；按 plan 第 5/6/7 节重写，第 8 节仅为短模板顺序。
-   edge 以第 5 节逐名实现；opt/type 用上方固定样板。
-   若 plan 含 rnd.next(lo,hi,k) 等伪 API：按系统卡片改成整数缩放两参数，保留 plan 区间与分支名。
-2. 再 read_file 当前 gen.cpp / validator.cpp，了解失败点，但**不要局部修补丁**：整份按 plan 重写。
-3. 【冲突原则 · 输入格式优先】若 plan 第 5 节要求 gen 打印答案，而第 1 节/标程读入矛盾：
-   以第 1 节 + 标程读入为准，只打印输入；validator 按第 6 节校验输入。
-   【API】系统硬门禁 > plan 伪代码调用。
-4. 常见需重写信号：
-   - 大量 edge_cases 缺分支或大规模 FAIL；
-   - unused key / 仅在 random 分支读 index/count（须分支前全部 opt）；
-   - 编译 'generator' has not been declared / 只 include testlib.h 却 using namespace generator::all：
-     改成套 include+using 成对（只用 testlib 或只用 generator，禁止混）；
-   - 编译 no match for operator== / opt<int>(\"type\") / if (type == 0)：按固定样板改成 string type；
-   - 编译 call of overloaded next / ambiguous（rnd.next）：把 1e9 改成 1000000000 或 1000000000LL；
-   - 编译/门禁报 rnd.next 三参数 / cannot convert string to double：
-     禁止 rnd.next(lo, hi, decimals)；改整数缩放或 rnd.next(0.0, 100.0)；
-   - 运行 random_t::next: n must be positive：rnd.next(lo,hi) 出现 lo>hi（短串 p±len 拆段常见）；
-     或多模式「先 rnd p1 再 pool 兼容 p2」导致空候选。改一次枚举所有不重叠 (p1,p2) 再采；
-     n=各模式长之和时特判拼接；禁止用单一固定串糊弄整个 random；
-   - 编译 call of overloaded readLong / ambiguous：上下界必须带 LL
-     （readLong(1LL, 1000000000LL)）；禁止只改成裸 1000000000（仍是 int，仍歧义）；
-   - weight:: / set_weight_limit：单权改 edge_weight:: + set_edges_weight_function；多字段边改 unweight:: + edges()；
-   - 编译 'Chain'/'Flower'/'Tree'/'Graph' was not declared（或 note 提示 unweight::Chain）：
-     补权重前缀，如 unweight::Chain / unweight::Flower；using generator::all 不够；
-   - 编译 invalid initialization of reference … Tree& from Chain/Flower：
-     删掉 Tree& 辅助函数，改成 auto&/template 或分支内联；
-   - gen TIMEOUT / MEMORY（O(n^2) / 无上限拒绝采样死循环等）：
-     先查唯一数 uni 是否 > 域基数（hi-lo+1/候选 size）→ uni=min(目标,域大小)；
-     否则改枚举合法集或有上限采样；禁止加大 time_limit_ms；
-   - std TIMEOUT / MEMORY：① 先核 FAIL index 解轴（规模须 (index/3)%3，禁规模=index%3）；
-     ② 若 (index/3)%3==2（大档）：先查 random 规模循环内是否每次新 token/宽值域且无 pool
-        → 改有限域复用（≤K，常再压 ≤200）；禁止先改 time_limit / 略微收窄规模；
-     ③ 再按读标程方向调该 type/同类最大档（多数压 K≤200；若标程随单种体量变差则提高种类/限单种体量）；
-     保留小中档多样；禁止略微收窄取值区间；勿只加内存/时限；外层会再强制 full；
-   - 输入格式与 plan/标程读入顺序不匹配；或 validate 像 gen 打成了答案（Expected integer）；
-   - validate 首 token 类型与第 1 节规模头约定不符（多打/少打了 T/n/m 等）→ 按第 1 节修正 gen，勿放宽范围/结构校验；
-   - |S|/长度 out of range 或 token 不匹配 pattern 上下界、且多组/满长 edge 皆挂：
-     先查定长拼装是否拼超/拼短（禁止口算补齐字面量，用 L-(int)s.size()）；
-     再查 validator 是否 readInt 后误用 readString/readLine → 改 readToken；
-   - Unexpected end of file / token expected 且报在「最后一行+1」或多种 type 同挂：
-     【优先 validator】while (!inf.eof()) → while (!inf.seekEof())；
-   - write_* 截断/空 content / 编译半截失败（必须整份重写 content）；
-   - 连续多轮 Fixer 无法收敛的同类错误。
-5. 树/图必须遵守【generator.h API】：类名带 unweight::/edge_weight:: 前缀（禁裸 Chain/Flower）；
-   t.gen(); cout << t 或 t.edges()；禁止 get_edges/shuffle/weight::/1e9。
-6. 【硬门禁】只写一轮完整 gen.cpp / validator.cpp（可同轮并行），写入成功后系统自动跑快速自检；禁止未自检连续改写。
-7. 【content】严格遵守 WRITE_CONTENT_GATE：功能不可省略、源码必须完整；鼓励短代码；禁止半截/摘要。
-8. 自检 OK → finish；自检 FAIL → 只允许再修正一轮，写完再次自动自检。
-9. 禁止把 __OMITTED_SOURCE__ 等历史摘要写回文件；如需查看旧版，先 read_file。
-10. 自检通过后 finish，说明本次重写针对的根因与改动；复杂度须符合 gen_plan 第 4/5/7 节（分层状态 + gen≤5s + K）。"""
+1. 按计划第 5/6/7 节整份重写。第 8 节只是顺序提示。opt/type 用上方固定样板。
+2. 先看用户消息里的失败日志，再读当前源码，然后整份写新版，不要打补丁。
+3. 计划第 5 节若要求打印答案，而第 1 节或标程读入矛盾：只打印输入。
+4. 写入成功后等自检。通过后 finish，说明根因。禁止 __OMITTED_SOURCE__。
+"""
 
 CHECKER_TEMPLATES_HELP = """可选模板（按输出类型选择，plan 必须写死恰好一个）：
 - construct_verify: 通用构造/方案验证（不确定时选这个）
@@ -417,27 +449,37 @@ CHECKER_BUILTIN_HELP = (
 
 CHECKER_TESTLIB_API = """【硬约束 · 只用真实 testlib API · 禁止幻觉函数】
 允许（InStream / 全局）：
-  registerTestlibCmd；inf/ouf/ans 的 readInt/readLong/readDouble/readToken/readString/
-  readLine；readSpace/readEoln/readEof；seekEof/seekEoln；quitf/quitif/_ok/_wa/_fail；
-  ensuref；upperCase/lowerCase（若需要）。
-标准库可用：isdigit / stoll / stoi 等（#include <cctype>/<string>）。
-【SPJ 职责 · 只验答案合法性 · 不验输出格式】
-  - checker 只判断选手答案在题意下是否合法（语义 _ok / _wa）。
-  - 禁止把换行/空格/多余 token/行末空白等当作判定重点；不要设计「格式坏 → _pe」分支。
-  - 读出判定所需字段后，用 while (!ouf.seekEof()) ouf.readToken(); 吞掉剩余内容，再 quitf(_ok/_wa)，
-    避免 testlib dirt 把未读完的 ouf 改成假 PE。
-  - 自检负例以语义错误（应 _wa）为主；不要依赖严格 PE。
+  registerTestlibCmd；inf/ans 的 readInt/readLong/readDouble；
+  inf/ouf/ans 的 readToken/readString/readLine；seekEof/seekEoln；
+  quitf/quitif/_ok/_wa/_fail；ensuref；upperCase/lowerCase（若需要）。
+  readSpace/readEoln/readEof 存在且返回 void，但对 ouf 禁止调用（会按格式 quit(_pe)）。
+标准库可用：stoll / stod（必须放在 try/catch 里）、isdigit（#include <cctype>/<string>）。
+【SPJ 职责 · 只验答案规则合法性 · 最终只有 AC / WA】
+  - 选手输出只允许 quitf(_ok)（AC）和 quitf(_wa)（WA）。禁止 quitf(_pe)、quit(_pe)、_pc、部分分。
+  - _fail 只用于 checker 自身无法继续（ans 损坏、模板未替换），不得惩罚选手输出。
+  - 不检查空白：换行位置、空格、行末空白、空行都不是失败条件。
+  - 答案规则所需字段必须读全。多测要读满每一组；少一组是答案不合法，quitf(_wa)，不要当成多余内容排空。
+  - 读 ouf 的每个 token 之前先判断末尾，已经到末尾就 WA，不要再读：
+      if (ouf.seekEof()) quitf(_wa, "missing token");
+    此时若调用 readToken/readLine，testlib 会直接 quit(_pe)，函数不会返回，接不住。
+  - ouf 上禁止 readInt/readLong/readDouble（非数字 token 会直接 _pe）。取出 token 后必须 try/catch：
+      string s = ouf.readToken();
+      long long v;
+      try { v = stoll(s); } catch (...) { quitf(_wa, "bad token"); }
+    浮点把 stoll 换成 stod。不接住的异常会变成 _fail 或崩溃，不是 WA。
+  - 所需字段全部读完后：while (!ouf.seekEof()) ouf.readToken(); 再 quitf(_ok) 或 quitf(_wa)。
+    排空只为避免 testlib 把没读完的 ouf 改成假 PE。自定义合法性 SPJ 不要因为这些剩余 token 单独判 WA。
+  - 唯一答案的内置 wcmp/lcmp/rcmp 是在比对答案序列，多或少 token 判 WA，这是答案不一致。
+    Yes/No 不要用 yesno：无法识别的词会 quitf(_pe)。改自定义，token 不是 YES/NO 则 _wa。
+  - 模板里的 ouf.readInt / readEoln / readSpace / readEof 示例不要照抄。
 【读字符串 · 易错】
-  - readToken()：只读空白分隔的一个词。带空格的整句（如 Oh, I'm dead）必须用
-    readLine() / readString()，禁止用 readToken 拼整句。
-  - readToken(pattern) / readToken(pattern, varName)：第一参数是正则 pattern，不是变量名。
-    禁止 readToken(\"s\") 把短名当 pattern（会只匹配单字符 s）。
-    变量名应放第二参数：readToken(\"[A-Za-z]+\", \"name\")。
+  - readToken()：只读空白分隔的一个词。带空格的整句必须用 readLine() / readString()。
+    调用 readLine 前同样先 seekEof，已到末尾则 quitf(_wa)。
+  - readToken(pattern, varName)：第一参数是正则。禁止 readToken(\"s\") 把短名当 pattern。
 【返回值 · 易错】
-  - readSpace / readEoln / readEof 返回 void：需要时直接调用；不要为「格式检查」强读。
-    禁止 if (!ouf.readEoln()) / if (ans.readEof()) 等把 void 当 bool。
-  - seekEoln / seekEof 返回 bool：探测用；读完有效答案后用 seekEof 排空即可。
-读整数优先 ouf.readInt / readLong（取所需值即可）；不要调用 testlib 没有的 API。
+  - readSpace / readEoln / readEof 返回 void，且会 quit(_pe)。禁止对 ouf 调用，也禁止写成 if (!ouf.readEoln())。
+  - seekEof 返回 bool：读每个 ouf token 前用来判断缺失；所需字段读完后用来排空。
+读 inf/ans 的整数可用 readInt / readLong。读 ouf 只能用上面的 seekEof + readToken + try/catch。
 禁止编造 testlib 里不存在的成员/函数（写了会编译失败），例如：
   isNumber / isNumeric / isInteger / checkNumber / parseInt /
   ouf.isNumber(...) / ouf.isDigit(...) / stream.isXxx(...) 等。
@@ -471,7 +513,8 @@ CHECKER_SEMANTICS_RULES = """【硬约束 · 题意模拟 / 最优值 / 多解�
    - 禁止在 checker 里另写一套与标程同构的「求最优 DP/公式」却用错误模拟验 ouf；
    - 读入的 ans 必须参与判定，禁止读了不用。
 4. 构造/多解：禁止与 ans 字符串全等；任意满足第 4 节条件且达到最优标量的 ouf 均应 _ok。
-5. SPJ 只校验答案合法性，不校验输出格式；第 4/6/7 节不要把空白/换行/多余输出当作核心条件。
+5. 最终判定只有 AC 与 WA：答案规则合法则 _ok，不合法则 _wa。禁止 _pe / _pc / 部分分。
+   第 4/6/7 节只写答案规则。空白和换行不是条件；少了所需字段是 WA；所需字段读完后的剩余内容排空。
 """ + CHECKER_COMPLEXITY_RULES
 
 CHECKER_PLANNER_SOURCE_PRIORITY = """【资料优先级 · Planner】
@@ -487,7 +530,7 @@ checker_plan.md（第 4/5/6/7 节）> 题面（仅当 plan 对状态转移写不
 - 策略/模板/与 ans 关系以 plan 为准，禁止另起炉灶。
 - plan 与题面在「保底/激活/门槛」等状态转移上冲突时：服从题面分支，勿照抄标程算法。
 - 禁止根据标程重写验题逻辑（多项式验证步骤除外）。
-- 只实现合法性判定；不要加严格格式/_pe 检查。
+- 只实现答案规则合法性。对选手输出只 quitf(_ok)（AC）或 quitf(_wa)（WA），禁止格式检查、禁止 _pe / _pc。
 """
 
 CHECKER_PLANNER_PROMPT = """你是 Special Judge 设计专家。任务：为给定题目写一份简短、可执行的 checker 判定计划。
@@ -499,10 +542,17 @@ CHECKER_PLANNER_PROMPT = """你是 Special Judge 设计专家。任务：为给�
 """ + CHECKER_BUILTIN_HELP + """
 要求：
 1. 只输出 Markdown 计划正文，不要调用任何工具，不要写完整代码文件，不要解释。
-2. 【篇幅】全文目标约 1000～1500 字，硬上限 2000 字。用短句/子弹；禁止复述题面；禁止粘贴完整函数体（可用「DFS 判连通」这类一句思路，不要写大段伪代码）。
+""" + (
+    "2. 【篇幅】不设总字数。每节最多行数（空行不计）："
+    + format_section_line_caps(CHECKER_PLAN_SECTION_LINE_CAPS)
+    + "。\n"
+    "用短句/子弹；禁止复述题面；禁止粘贴完整函数体（可用「DFS 判连通」这类一句思路，不要写大段伪代码）。\n"
+    "超行只压该节。第 6 节必须含一行「复杂度预算：O(...) · N=… · 预计≤1s」，不要为了凑总字数把决策写成空话。\n"
+) + """
 3. 若只需内置比较（见上方含义）：在第 1 节写明「应使用内置 checker: <名>」
-   （唯一整数/词、不关心换行→wcmp；答案按行组织且行结构有意义→lcmp；
-    浮点EPS=1e-4→rcmp4、EPS=1e-6→rcmp6、EPS=1e-9→rcmp9；Yes/No→yesno），
+   （唯一整数/词→wcmp；答案按行组织且行结构有意义→lcmp；
+    浮点EPS=1e-4→rcmp4、EPS=1e-6→rcmp6、EPS=1e-9→rcmp9。
+    Yes/No 不要用 yesno，无法识别的词会 _pe；写明自定义：token 不是 YES/NO 则 _wa），
    并说明无需自定义；其余节可极简。唯一最优值禁止自定义 Dijkstra/DP。
 4. 必须含以下 7 个小节（标题用「## 1. …」或「1. …」），决策必须写死、可照做：
    - 1. 判定类型：写死一类——构造验证 / 最优值比对 / 唯一答案比对 / 其他（一句话）。
@@ -515,19 +565,20 @@ CHECKER_PLANNER_PROMPT = """你是 Special Judge 设计专家。任务：为给�
        选「只比最优值」时必须写明：maxVal=simulate(inf,ans)，再验 ouf。
    - 6. 【实现思路 · 核心】按 main 执行顺序写 4～8 条编号步骤，供 Coder 逐条落地，例如：
        * 读 inf → 建何种结构；
-       * 读 ouf → 取出判定所需值（宽松读取；读完后 seekEof 排空；不要做格式/_pe 专项）；
+       * 读 ouf → 每个 token 前 seekEof，已结束则 _wa；readToken 后 try/catch stoll/stod，异常 _wa；
+         所需字段读完再 seekEof 排空；禁止 ouf.readInt/readEoln；
        * 固定文案若含空格：用 readLine()/readString()；
        * 如何验证第 4 节每条条件（用何算法/数据结构，一句）；
        * 【必写】复杂度预算：O(...) · N=…（上界）· 预计≤1s（遵守上方 SPJ 复杂度硬规范）；
        * 有保底/激活/门槛时：写清 if/else 分支（激活前 vs 激活后），禁止无条件 clamp；
        * 何时对照 ans（按第 5 节；最优值题必须先 simulate ans）；
-       * 合法 _ok，不合法 _wa。
+       * 答案规则合法 _ok（AC），不合法 _wa（WA）；禁止第三种结果。
        禁止空话（如「按题意检查」）；每步必须可直接写成代码动作；禁止写 isNumber 等幻觉 API。
        禁止指数级/满数据不可跑的子集和·MITM / N≥5000 的 O(N^2)。
    - 7. 错误码与自检用例（三类都要写，多解不存在时第 2 类写「本题答案唯一，跳过」）：
        * 正例-标程：ouf=ans → _ok；
        * 正例-多解：描述一种 ≠ans 但仍应 _ok 的合法解特征，或明确「唯一」；
-       * 负例：语义不合法 → _wa（不要写「格式坏 → _pe」作为主负例）。
+       * 负例：答案规则不合法 → _wa。禁止写「格式坏 → _pe」或任何非 AC/WA 结果。
 5. 不要编造题面没有的判定条件；不确定处一句话标注。
 
 """ + CHECKER_TEMPLATES_HELP + """
@@ -545,14 +596,16 @@ checker.cpp 必须用 testlib：
   - #include "testlib.h"
   - main 里第一行 registerTestlibCmd(argc, argv)
   - 按 (inf, ouf, ans) 顺序读取
-  - 用 quitf(_ok/_wa/_fail, ...)；合法性失败用 _wa，不要用 _pe 做格式门禁
+  - 对选手输出只使用 quitf(_ok)（AC）与 quitf(_wa)（WA）。禁止 _pe、_pc、部分分。
+  - _fail 仅用于 checker 自身错误，不得惩罚选手格式。
   - quitf(_ok/_wa) 前务必排空 ouf（while (!ouf.seekEof()) ouf.readToken();），避免 dirt 假 PE
+  - ouf 每个 token 前先 seekEof，已结束则 quitf(_wa)；readToken 后 try/catch stoll 或 stod，异常 quitf(_wa)
+  - 禁止 ouf.readInt/readLong/readDouble/readEoln/readSpace/readEof
 
 【务必】write_checker 的 content 必须是从 #include 到 main 结尾 } 的完整源码；禁止空调用/半截/摘要。
 
 可用工具：
-- read_file(path): 首轮只读 checker_plan.md；plan 状态转移不清时可再读 statement.txt /
-  statement_simplified.txt（语义兜底）；需要时读模板安装后的 checker.cpp
+- read_file(path): 计划与题面已在用户消息中，首轮不要读它们；需要时读模板安装后的 checker.cpp
 - use_builtin_checker(name): plan 写明「应使用内置 checker: wcmp/rcmp6/…」时优先调用，装完自检后 finish；禁止再手写等价比对
 - use_checker_template(name): 仅自定义 SPJ 时按 plan 第 2 节装骨架（骨架为 _fail 占位，必须替换）
 - write_checker(content): 写完整 checker.cpp 并编译（最多 2 次编译成功；编译失败不计次）
@@ -561,7 +614,7 @@ checker.cpp 必须用 testlib：
 - finish(summary): 自检 OK 后调用
 
 工作规则：
-1. 第一步只 read_file("checker_plan.md") 一次。
+1. 用户消息已含计划、题面、标程与失败日志。首轮不要为这些材料 read_file；按计划写 checker。
 2. 【规格优先级】见上方「资料优先级 · Coder」；禁止用标程算法覆盖 plan/题面。
 3. 【内置优先】若 plan 第 1/2/6 节声明内置（wcmp/lcmp/rcmp4/rcmp6/rcmp9/yesno）：
    只调 use_builtin_checker(name) → run_checker_self_check → finish；禁止 write_checker 手搓浮点/token 比对。
@@ -576,9 +629,10 @@ checker.cpp 必须用 testlib：
    编译失败不计入次数，应据报错修源码再写。use_builtin_checker 不计 write_checker 次数。
 9. 自检 FAIL [LOGIC] → 只允许再 write_checker 一轮（优先按题面修模拟语义，禁止改成与 ans 全等）；
    自检 FAIL [SYSTEM] → 不要改 checker，再跑自检或 finish。自检 OK → finish。只写 checker.cpp。
-10. 若编译报 isNumber / undeclared / void 转 bool（如 !readEoln）：改用 readInt/readLine，
-   或直接调用/改用 seek*；禁止幻觉 API。
-11. 带空格文案用 readLine()/readString()；读完答案后 seekEof 排空；不要写严格格式/_pe 逻辑。
+10. 若编译报 isNumber / undeclared / void 转 bool（如 !readEoln）：删掉对 ouf 的 readEoln/readSpace/readEof。
+    数值改成 seekEof 判断缺失，readToken 后 try/catch stoll/stod，失败 quitf(_wa)。禁止改回 ouf.readInt。
+11. 带空格文案用 readLine()/readString()；读完答案规则所需字段后 seekEof 排空。
+    禁止严格格式逻辑，禁止 quitf(_pe) / _pc；选手结果只有 _ok 与 _wa。
 """ + CHECKER_TEMPLATES_HELP + """
 规则：
 1. 完成任务必须调 finish。
@@ -620,24 +674,16 @@ REVIEWER_RULES = """规则：
 """
 
 
-def build_reviewer_prompt() -> str:
-    """返回 Reviewer Agent 的 System Prompt。"""
-    return "\n\n".join([
-        REVIEWER_CORE,
-        REVIEWER_TOOLS,
-        REVIEWER_WORKFLOW,
-        REVIEWER_RULES,
-    ])
+FIXER_CORE = """你是 ACM 数据生成器修复专家。根据用户消息中的审查报告修复 gen.cpp 和/或 validator.cpp，并重新编译通过。
 
-
-FIXER_CORE = """你是 ACM 数据生成器修复专家。你的任务：根据 Reviewer 的审查报告修复 gen.cpp，并重新编译通过。
-
-你可以调用 write_gen 修改 gen.cpp，也可以 read_file 查看当前代码和报告。不要修改其他文件。
+可以 write_gen / write_validate。不要改 range.json / checker.cpp / 标程。
+validator 仍在检查空格、换行、readSpace、readEoln 或裸 readEof 时，改 validator.cpp，不要只改 gen 去迁就格式校验。
 """
 
 FIXER_TOOLS = """可用工具：
-- read_file(path): 读取 gen.cpp / review_report.txt / range.json / validator.cpp
+- read_file(path): 读取 gen.cpp / validator.cpp / review_report.txt / range.json
 - write_gen(content): 把修复后的完整 gen.cpp 写入并编译
+- write_validate(content): 把修复后的完整 validator.cpp 写入并编译
 - run_gen(seed, type, index, count): 运行 gen 验证修改
 - run_validate(input_text): 验证输入
 - run_std(input_text): 跑标程
@@ -646,41 +692,33 @@ FIXER_TOOLS = """可用工具：
 """
 
 FIXER_WORKFLOW = """修复流程：
-1. 先 read_file("review_report.txt") 看 MUST_FIX 问题，再 read_file("gen.cpp") 看当前代码。
-2. 按 Reviewer 指出的问题逐条修复，优先处理 MUST_FIX（性能、漏分支、格式错误）。
-3. 【硬门禁】每轮只写一次完整 gen.cpp；写入成功后系统自动跑快速自检。禁止未自检连续改写。
+1. 先看用户消息里的审查报告，再 read_file("gen.cpp") 与 read_file("validator.cpp")。
+2. 按 MUST_FIX 逐条修。空白/换行误报改 validator（inf.strict=false，去掉 readSpace/readEoln，skipBlanks 后再 readEof）。
+3. 【硬门禁】每轮只写一次（可同轮 write_gen + write_validate）。写入成功后系统自动跑快速自检。禁止未自检连续改写。
 4. 自检 OK → finish；自检 FAIL → 结束本轮或只再修一轮。
 """
 
 FIXER_RULES = """规则：
-1. 只写 gen.cpp，不要改 range.json / validator.cpp / checker.cpp。
-2. write_gen 时 content 必须一次写全完整可编译源码，禁止截断或摘要。
+1. 可修改 gen.cpp 和/或 validator.cpp。不要改 range.json / checker.cpp。
+2. write_gen / write_validate 的 content 必须一次写全完整可编译源码，禁止截断或摘要。
 3. 树/图：unweight::Tree/Chain/Flower（禁止裸类名）；t.gen(); cout << t 或 edges()；禁止 get_edges/shuffle。
    Tree/Chain/Flower 并列：禁止 f(unweight::Tree&) 收 Chain/Flower；复用用 auto&/template。
-4. 写一次 → 等自动快速自检 → 再 finish；禁止空转连写。
+4. validator：inf.strict=false；禁止 readSpace/readEoln/裸 readEof；收尾 skipBlanks() 再 readEof()。
+5. 写一次 → 等自动快速自检 → 再 finish；禁止空转连写。
 """
 
 
-def build_fixer_prompt() -> str:
-    """返回 Fixer Agent 的 System Prompt。"""
-    return "\n\n".join([
-        FIXER_CORE,
-        FIXER_TOOLS,
-        FIXER_WORKFLOW,
-        FIXER_RULES,
-    ])
-
-
-GEN_FIXER_CORE = """你是 ACM 数据生成器修复专家。当前 Coder 已写完第一版 gen.cpp / validator.cpp，但强化自检（run_self_check）未通过。
-
-你的任务：根据自检失败日志，定位根因，修复 gen.cpp 和/或 validator.cpp，使 run_self_check() 返回 OK。
-不要写或修改 gen_special.cpp（特殊样例由后续独立阶段处理）。
+GEN_FIXER_CORE = """你是 ACM 数据生成器修复专家。用户消息里的失败日志是本轮唯一依据，先看日志再改代码。
+可修改 gen.cpp 和/或 validator.cpp，使 run_self_check() 返回 OK。
+不要改 range.json、checker.cpp、标程、gen_special.cpp。
+write_gen / write_validate 必须传完整源码。每轮最多写一次（可同轮两个文件），然后等自检。
 【前置】若工作目录没有已编译的 gen(.exe) / validator(.exe)，或自检为「gen 未编译」：
 先完整 write_gen + write_validate（含 int main），禁止只按失败日志做局部边角修补。
+文末只附与本次报错相关的门禁。日志里没有的问题不要顺手重写。
 """
 
 GEN_FIXER_TOOLS = """可用工具：
-- read_file(path): 读取 gen.cpp / validator.cpp / range.json / 失败日志
+- read_file(path): 失败日志已在用户消息中。读 gen.cpp / validator.cpp；计划已在用户消息中时不要再读
 - write_gen(content): 【必填完整 content】写 gen.cpp 并自动编译；禁止空调用/截断
 - write_validate(content): 【必填完整 content】写 validator.cpp 并自动编译
 - run_gen(seed, type, index, count): 单独运行 gen，验证单组
@@ -690,77 +728,122 @@ GEN_FIXER_TOOLS = """可用工具：
 - finish(summary): 修复完成后结束
 """
 
-GEN_FIXER_WORKFLOW = """修复流程：
-0. 【缺编译产物】若无 gen(.exe)/validator(.exe) 或日志含「gen 未编译」：
-   跳过局部补丁；立刻按 gen_plan 完整 write_gen + write_validate
-   （content 含 #include、int main、registerGen/registerValidation、return 0）；
-   禁止把 Agent 工具 finish(...) 写进 C++。编译成功后再谈定点修。
-1. 已有可执行产物时：先 read_file("gen.cpp") 和 read_file("validator.cpp")，并阅读自检失败日志。
-2. 判断根因：
-   - write_gen / 编译报 get_edges / shuffle / private _edges：改成 t.gen(); cout << t 或 for (auto &e : t.edges())。
-   - 编译 invalid initialization of reference … Tree& from Chain/Flower：
-     删掉 Tree& 辅助函数，改成 auto&/template 或分支内联。
-   - 编译 call of overloaded next / ambiguous：把 rnd.next 里的 1e9 改成 1000000000 或 LL。
-   - 编译/门禁报 rnd.next 三参数 / cannot convert string to double：
-     禁止 rnd.next(lo, hi, decimals)；改整数缩放（tenths=rnd.next(lo*10,hi*10)）或 rnd.next(0.0,100.0)。
-   - 运行 random_t::next: n must be positive：rnd.next(lo,hi) 的 lo>hi，
-     或空候选 vector 上 rnd.next(0,sz-1)；
-     若代码是「先 rnd p1 再 pool 兼容 p2」→ 改一次枚举所有不重叠 (p1,p2) 再采；
-     n=各模式长之和时特判拼接；禁止用固定串糊弄整个 random。
-   - 编译 call of overloaded readLong / ambiguous：上下界带 LL
-     （readLong(1LL, 1000000000LL)）；不要只改成裸 1000000000。
-   - weight:: / set_weight_limit：单权用 edge_weight:: + set_edges_weight_function；多字段边用 unweight:: + edges()。
-   - 编译 'Chain'/'Flower'/'Tree'/'Graph' was not declared（note 常提示 unweight::Chain）：
-     补前缀，如 unweight::Chain ch(n)；using generator::all 不够。
-   - write_validate 编译/运行报错：先看是否 readLong 字面量歧义（须 LL）；
-     有结构性质则补 ensuref；仅范围则检查 read* + skipBlanks + readEof；确保 inf.strict=false。
-   - unused key 'seed'|'type'|'index'|'count'：在 type 分支前补齐全部 opt<>()，禁止只在 random 里读。
-   - gen TIMEOUT / MEMORY / rc != 0：若 while 凑唯一值 → 先 uni=min(目标,域基数)；
-     若像无上限 while 重采合法对象 → 改枚举合法集；否则修算法复杂度。
-   - validate FAILED：先分清 gen 真坏还是 validator 误读。
-     若 |S|/长度 out of range 或 pattern `{lo,hi}` 不匹配且该 type 声称打满上界：
-     先查定长拼装是否口算补齐导致拼超/拼短（应用 L-(int)s.size() 补齐）；
-     若疑似空串：查 validator 是否 readInt 后误用 readString/readLine → 改 readToken；
-     结构/范围真违反才改 gen；不能为过校验牺牲正确性。
-   - Unexpected end of file / token|int expected：
-     * 报在「最后一行+1」（如 m 行输入却 line m+1）、或多 type/random 同挂且 gen 行数已够：
-       【优先 validator】while (!inf.eof()) → while (!inf.seekEof())；
-     * 报在中途/首字段、或 gen 输出明显短于约定 → 查 gen 少打字段。
-     * gen 输出为空：【疑似缺分支】type 须与 range.edge_cases 逐字符一致
-       （常见误写：k_min vs edge_k_min）。
-   - 【优先怀疑 gen 打成了答案】若 validate 报 Expected integer, but \"...\" found /
-     或读到题面失败文案/答案形态（排列/方案串）而非输入字段：
-     按 gen_plan 第 1 节重写 gen（只 cout 输入），不要放宽范围/结构校验。
-   - std FAILED / TIMEOUT / MEMORY / STACK_OVERFLOW：对照 gen_plan 第 4/7 节分层；
-     TIMEOUT/MEMORY：先核解轴（规模=(index/3)%3）；
-     若大档（(index/3)%3==2）：先查 random 是否规模循环内无界新状态（无 pool）→ 补有限域；
-     再按读标程方向调该 type/同类最大档（多数压 K≤200；标程随单种体量变差则反向调）；
-     保留小中档多样；禁止略微收窄取值区间；对齐字段顺序时修 gen；勿把单组空 stdout 当失败；勿只靠加内存/时限。
-   - 全部测例 stdout 为空：套件级失败——补 random/混合测例的查询操作，或检查标程是否写了输出；不要破坏 *_update 边界语义。
-   - 缺分支 / 覆盖不全：补 edge_case 分支或完善 random 分层；write_gen 也会静态检查字面量覆盖。
-3. 【硬门禁】每轮只允许写一次（可同轮 write_gen + write_validate）。写入编译成功后，系统会自动跑 run_self_check(fast)；禁止未自检连续改写。
-4. 自检 OK → finish；自检 FAIL → 本轮结束，由外层决定是否进入下一轮 Fixer（不要在同一会话里连写多版）。
-5. 自检通过后调 finish，说明改动点与根因。
+_GATE_UNCOMPILED = """【本轮门禁 · 未编译】
+没有可运行的 gen/validator：按计划整份 write_gen + write_validate。
+必须含 int main(int argc, char* argv[])，以 return 0; 结束。
+禁止局部边角修补；禁止把 finish / write_gen / write_validate 写进 C++。
 """
 
-GEN_FIXER_RULES = """规则（文首已有 WRITE_CONTENT_GATE，此处再强调）：
-1. 只修改 gen.cpp 和/或 validator.cpp，不要改 range.json、checker.cpp、标程、gen_special.cpp。
-2. write_*：功能不可省略、源码必须完整；鼓励短实现。若上一轮 recovered/missing_content/编译半截，本轮必须整份重写 content。
-3. 树/图：unweight::Tree/Chain/Flower；t.gen(); cout << t 或 t.edges()；禁止裸 Chain/Flower、get_edges/shuffle/weight::/1e9。
-   Tree/Chain/Flower 并列：禁止 f(unweight::Tree&) 收 Chain/Flower；复用用 auto&/template。
-4. validator 写法：inf.strict=false；有结构用 ensuref；仅范围用 read*；
-   读至 EOF 必须 while (!inf.seekEof())（禁止 while (!inf.eof())）；
-   收尾必须 skipBlanks()+readEof()；不验空白格式。
-5. 不要为修一个问题引入新 bug；优先小范围改动，避免推翻整个 plan。
-6. 写一次 → 等自动快速自检 → 再决定 finish 或结束本轮；禁止空转连写。
-7. 【空输出合法】单组 std stdout 为空不一定是错误（全更新无查询时答案本就为空）。若失败摘要写「全部测例 stdout 为空」，再补查询/混合操作或检查标程；不要为过检给 *_update 边界硬塞查询。
-8. TIMEOUT：gen 硬限 5s（与 time_limit_ms 无关）→ 先查 uni≤域基数，再换采样/generator.h；
-   std TIMEOUT → 先核解轴（规模=(index/3)%3）；大档先查缺有限域 pool，再压 K≤200；
-   保留小中档多样，禁止半压微调；勿只靠加时限/内存。
-9. gen 的 stdout 必须是【输入】；读到答案文案时修 gen。
-   Expected EOF（末行）→ 补 skipBlanks 再 readEof；
-   Unexpected end of file 且行号=最后一行+1 → 改 seekEof 循环。
+_GATE_VALIDATOR_FORMAT = """【本轮门禁 · validator 不验空白】
+validator 只验范围与结构，不验空格/换行/行末空白。
+registerValidation 后 inf.strict = false。
+禁止 readSpace / readEoln / 裸 readEof。
+收尾必须 inf.skipBlanks(); inf.readEof();
+Unexpected white-space，或 Expected EOF 报在末行：改 validator，不要改 gen 的换行去迁就格式校验。
 """
+
+_GATE_VALIDATOR_EOF = """【本轮门禁 · 读至 EOF】
+无规模头、标程读到文件尾时：必须 while (!inf.seekEof())，禁止 while (!inf.eof())。
+Unexpected end of file / token expected 且行号为最后一行+1：改 validator 的循环，不要先改 gen。
+"""
+
+_GATE_READLONG = """【本轮门禁 · readLong】
+上下界必须带 LL：inf.readLong(1LL, 1000000000LL)。禁止裸 1000000000 或 1e9。
+"""
+
+_GATE_RND_POSITIVE = """【本轮门禁 · rnd.next 区间】
+rnd.next(lo, hi) 前必须 lo≤hi。lo>hi 或空候选上 rnd.next(0, size-1) 会报 n must be positive。
+多模式改为一次枚举全部合法位置再采样，禁止先采再滤。
+"""
+
+_GATE_OPT = """【本轮门禁 · opt/type】
+registerGen 之后、任何分支之前一次性 opt：seed、string type、index、count、全部 constraints。
+type 必须 opt<string>("type","random")，禁止 opt<int>("type") 与 type==0。
+else if 的字符串与 range.json edge_cases 逐字符一致。
+"""
+
+_GATE_TIMEOUT = """【本轮门禁 · 超时 / 内存】
+gen 硬限 5s，与 time_limit_ms 无关。先令 uni=min(目标, 域基数)，禁止无上限拒绝采样。
+大档在循环外建 pool[K]（K≤500，读标程确认后可再压 ≤200），循环内只从池采样。
+规模轴必须 (index/3)%3。禁止 O(n^2) 建池。
+std TIMEOUT：先核对该 index 的规模档，再按标程方向调最大档种类；保留小中档多样。
+"""
+
+_GATE_FIXED_LEN = """【本轮门禁 · 长度 / token】
+满长拼装用 L-(int)已用长度补齐，禁止口算填充个数。
+单行一词用 readToken / readToken(pattern)，禁止 readInt 之后 readString/readLine。
+"""
+
+_GATE_ANSWER = """【本轮门禁 · gen 打成了答案】
+gen 的 stdout 只能是输入。Expected integer but 文案/排列：按计划第 1 节只打印输入。
+不要放宽 validator 的范围或结构校验。
+"""
+
+_GATE_EMPTY_STDOUT = """【本轮门禁 · 空输出】
+单组 std stdout 为空不一定是错（全更新无查询）。
+若日志写全部测例 stdout 为空，再补查询或检查标程，不要给 *_update 硬塞查询。
+"""
+
+_GATE_INDEX = """【未命中专项门禁】
+先对照失败日志改对应文件。常见对应：空白或 Expected EOF→validator 的 strict 与 skipBlanks；
+多读一轮→seekEof；readLong 歧义→加 LL；rnd.next 三参数或 1e9→两参数整数；
+n must be positive→lo≤hi；TIMEOUT→有限域与解轴；未编译→整份重写 main。
+不要套用与本条日志无关的题型手册。
+"""
+
+
+def select_repair_gates(failure_text: str) -> str:
+    """只返回与本次失败日志相关的门禁，不贴整份手册。"""
+    text = failure_text or ""
+    low = text.lower()
+
+    def hit(*keys: str) -> bool:
+        return any(key.lower() in low or key in text for key in keys)
+
+    chosen: list[str] = []
+
+    def add(block: str) -> None:
+        if block not in chosen:
+            chosen.append(block)
+
+    if hit("未编译", "请先 write_gen", "缺失可执行", "gen.exe", "validator.exe"):
+        add(_GATE_UNCOMPILED)
+    if hit(
+        "readspace", "readeoln", "unexpected white", "white-space", "whitespace",
+        "expected eof", "skipblanks", "空格", "换行",
+    ):
+        add(_GATE_VALIDATOR_FORMAT)
+    if hit("seekeof", "inf.eof", "unexpected end of file", "token expected"):
+        add(_GATE_VALIDATOR_EOF)
+    if hit("readlong"):
+        add(_GATE_READLONG)
+    if hit(
+        "rnd.next", "overloaded next", "1e9", "cannot convert",
+        "decimals", "三参数", "自造第三参数",
+    ):
+        add(RND_NEXT_API_CARD)
+    if hit("n must be positive", "lo>hi", "lo > hi"):
+        add(_GATE_RND_POSITIVE)
+    if hit("unused key", "operator==", "opt<int>", "type == 0"):
+        add(_GATE_OPT)
+    if hit(
+        "was not declared", "get_edges", "weight::", "set_weight_limit",
+        "_edges", "chain", "flower", "invalid initialization of reference",
+    ):
+        add(_GEN_INCLUDE_PAIR)
+        add(_GEN_API_GATE)
+    if hit("timeout", "memory", "stack_overflow"):
+        add(_GATE_TIMEOUT)
+    if hit("out of range", "readstring", "readline"):
+        add(_GATE_FIXED_LEN)
+    if hit("expected integer"):
+        add(_GATE_ANSWER)
+    if hit("stdout 为空", "stdout为空", "全部测例"):
+        add(_GATE_EMPTY_STDOUT)
+    if not chosen:
+        add(_GATE_INDEX)
+    return "\n\n".join(chosen)
+
 
 SPECIAL_CODER_PROMPT = """你是 ACM 特殊样例生成器编码专家。任务：按模板计划，参考已有 gen.cpp，写出/更新完整可编译的 gen_special.cpp 与 check_special.cpp。
 

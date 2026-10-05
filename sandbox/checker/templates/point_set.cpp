@@ -21,25 +21,18 @@ int main(int argc, char *argv[]) {
     // inf.readEoln();
     // inf.readEof();
 
-    // ---- TODO: 读取 ouf 中的点集 ----
-    // 示例：
-    // int k = ouf.readInt(1, n, "k");
-    // ouf.readEoln();
-    // vector<pair<int,int>> pts(k);
-    // for (int i = 0; i < k; ++i) {
-    //     int x = ouf.readInt(-1e9, 1e9, "x");
-    //     ouf.readSpace();
-    //     int y = ouf.readInt(-1e9, 1e9, "y");
-    //     pts[i] = {x, y};
-    //     ouf.readEoln();
-    // }
-    // ouf.readEof();
+    // ---- TODO: 读取 ouf 中的点集（点数必须读满）----
+    // 禁止 ouf.readInt / readLong / readDouble / readEoln / readSpace / readEof。
+    // 每个数：if (ouf.seekEof()) quitf(_wa, "missing token");
+    //         string s = ouf.readToken();
+    //         long long v; try { v = stoll(s); } catch (...) { quitf(_wa, "bad token"); }
+    // 所需字段读完后：while (!ouf.seekEof()) ouf.readToken();
 
     // ---- TODO: 检查点集合法性 ----
     // 1. 坐标范围、点数是否符合题意
     // 2. 是否满足几何性质：不重合、凸包、简单多边形、包含/覆盖关系等
     // 满足则 quitf(_ok, ...)，否则 quitf(_wa, ...)
-    // 格式错误用 quitf(_pe, "...");
+    // 答案规则合法 quitf(_ok)（AC），不合法 quitf(_wa)（WA）。禁止 _pe / 格式检查。
 
     // 默认占位：未替换 TODO 时必须失败，避免不读 ouf 就 _ok 触发 dirt/PE。
     quitf(_fail, "TODO: replace template placeholder");

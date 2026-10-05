@@ -23,10 +23,11 @@ int main(int argc, char *argv[]) {
     // ...
     // long long expected = ans.readLong();  // 或从输入计算
 
-    // ---- TODO: 读取 ouf 的格式，并检查是否与上述条件一致 ----
-    // 若一致：quitf(_ok, "accepted");
-    // 否则：quitf(_wa, "...");
-    // 格式错误用 quitf(_pe, "...");
+    // ---- TODO: 读取答案规则所需的 ouf 字段，并检查是否满足上述条件 ----
+    // 每个 token 前 if (ouf.seekEof()) quitf(_wa, "missing token");
+    // string s = ouf.readToken(); 数值用 try { stoll/stod } catch (...) { quitf(_wa, "bad token"); }
+    // 禁止 ouf.readInt / readEoln / readSpace / readEof。所需字段读完后排空 ouf。
+    // 规则合法 quitf(_ok)（AC），不合法 quitf(_wa)（WA）。
 
     // 默认占位：未替换 TODO 时必须失败，避免不读 ouf 就 _ok 触发 dirt/PE。
     quitf(_fail, "TODO: replace template placeholder");

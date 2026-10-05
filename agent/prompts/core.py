@@ -31,7 +31,8 @@ TOOLS_FULL = """可用工具：
 - write_checker(content): 写自定义 checker.cpp（仅答案不唯一/需额外判定时）
 - use_builtin_checker(name): 安装内置 checker，答案唯一时优先用。
   lcmp=按行·严格行结构；wcmp=按token·忽略换行(唯一答案首选)；
-  rcmp4=浮点EPS=1e-4；rcmp6=浮点EPS=1e-6；rcmp9=浮点EPS=1e-9；yesno=大小写不敏感Yes/No。
+  rcmp4=浮点EPS=1e-4；rcmp6=浮点EPS=1e-6；rcmp9=浮点EPS=1e-9。
+  Yes/No 不要用 yesno（无法识别的词会 _pe），改自定义 checker。
   多解/构造勿用内置。
 - run_gen(seed, type): 跑编译好的 gen 二进制生成一组输入，返回输入文本
 - run_validate(input_text): 校验一段输入是否合法（跑编译好的 validator）
@@ -355,7 +356,7 @@ BASE_GEN_RULES_CORE = """gen.cpp 必须满足（testlib / ACM-generator 写法�
     一位小数示例：tenths=rnd.next(10,100) → 打印 1.0～10.0。
     【禁止误解】「禁止纯整数冒充 decimals」= 禁止全程只打印无小数点的整数、从不出现非整数；
     不等于禁止两参数 rnd.next。两参数缩放后再打印小数 = 正确且推荐。
-    【严禁】rnd.next(lo, hi, k) / rnd.next(0, 100, 1) 把第三参当小数位数（无此 API；write_gen 会拒写）。
+    （三参数 rnd.next(lo,hi,k) 无此重载，详见 RND_NEXT_API_CARD；write_gen 会拒写。）
     禁止对该浮点字段用 printf(\"%d\") / cout<<int 冒充（即使 validator 用 readDouble 也能过整数）；
     random 与各 edge 分支都必须能出现非整数（除非该 edge 名明确要求全整数）。
     k 以 constraints.*.decimals 为准（与题面不一致时以题面为准并回写 range）。  - 有 sum_* 多测：必须按 MULTI_TEST「remain 拆分」实现；禁止 bA=大 且 bB=大 双顶格。
