@@ -6,18 +6,20 @@
     python setup.py
     # 或：python scripts/bootstrap_env.py
 
-Windows 也可双击 setup.bat。
+Windows 可在项目目录打开终端执行上述命令。
 
 完成后用 PyCharm 打开本项目，解释器选 .venv，运行 gui.py 或 python -m gui 即可。
 
-说明：本文件是交互式环境初始化脚本，不是 setuptools 打包入口；
-包元数据见 pyproject.toml（pip install -e ".[dev]"）。
+说明：交互实现集中在本文件；setup.py 是兼容入口与 setuptools 构建桥接。
+包元数据以 pyproject.toml 为准。
 """
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
+from urllib.parse import urlsplit
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -25,7 +27,6 @@ ROOT = Path(__file__).resolve().parent
 if ROOT.name == "scripts":
     ROOT = ROOT.parent
 ENV_PATH = ROOT / ".env"
-REQ_PATH = ROOT / "requirements.txt"
 VENV_DIR = ROOT / ".venv"
 
 # 预设：显示名 -> (base_url, 默认模型)
@@ -206,64 +207,77 @@ def _venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
-def _venv_pip() -> Path:
-    if os.name == "nt":
-        return VENV_DIR / "Scripts" / "pip.exe"
-    return VENV_DIR / "bin" / "pip"
-
-
-# 国内镜像，减轻 PyPI 超时；editable 用 --no-build-isolation 避免再拉构建隔离环境
+# 单次只用一个索引，不混用 extra-index-url，避免不同源之间的包选择歧义。
 PIP_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
+PYPI_INDEX_URL = "https://pypi.org/simple"
 
 
-def _pip(vpy: Path, *args: str) -> None:
-    """在 venv 里执行 pip，默认走清华镜像。"""
-    cmd = [str(vpy), "-m", "pip", *args]
-    if "-i" not in args and "--index-url" not in args:
-        cmd.extend(["-i", PIP_INDEX_URL])
-    subprocess.check_call(cmd)
+def _source_label(url: str) -> str:
+    """日志不回显自定义索引里可能携带的账号、口令或 query token。"""
+    return urlsplit(url).hostname or "自定义源"
 
 
-def ensure_venv_and_deps() -> None:
-    py = sys.executable
-    ver = sys.version_info
-    if ver < (3, 10):
-        _print(f"需要 Python 3.10+，当前为 {ver.major}.{ver.minor}.{ver.micro}")
-        sys.exit(1)
+def _pip(vpy: Path, *args: str, index_url: str = PIP_INDEX_URL,
+         fallback: bool = True, timeout: int = 30, retries: int = 2) -> None:
+    """显式解释器、可见进度、有限重试；受控地从默认镜像回退官方源。"""
+    sources = [index_url]
+    if fallback and index_url.rstrip("/") == PIP_INDEX_URL.rstrip("/"):
+        sources.append(PYPI_INDEX_URL)
+    for position, source in enumerate(sources):
+        command = [
+            str(vpy), "-m", "pip", "--disable-pip-version-check",
+            *args, "--timeout", str(timeout), "--retries", str(retries),
+            "--index-url", source,
+        ]
+        _print(f"  下载源: {_source_label(source)}")
+        # 显式源不被系统 extra-index/no-index/find-links 偷偷混入；保留环境变量中的代理/CA。
+        env = dict(os.environ)
+        for name in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_NO_INDEX", "PIP_FIND_LINKS"):
+            env.pop(name, None)
+        env["PIP_CONFIG_FILE"] = os.devnull
+        env["PIP_NO_INPUT"] = "1"
+        completed = subprocess.run(command, cwd=ROOT, env=env, check=False)
+        if completed.returncode == 0:
+            return
+        if position + 1 == len(sources):
+            # 不在异常里泄露可能含密码的完整命令。
+            raise RuntimeError(f"pip 安装失败（退出码 {completed.returncode}，源 {_source_label(source)}）")
+        _print("  镜像安装失败，使用官方 PyPI 重试；已下载的缓存会继续复用。")
 
-    if not VENV_DIR.exists():
-        _print(f"\n创建虚拟环境: {VENV_DIR}")
-        subprocess.check_call([py, "-m", "venv", str(VENV_DIR)])
-    else:
-        _print(f"\n虚拟环境已存在: {VENV_DIR}")
 
+def ensure_venv_and_deps(*, index_url: str = PIP_INDEX_URL, fallback: bool = True,
+                         dev: bool = True, upgrade: bool = False,
+                         timeout: int = 30, retries: int = 2) -> None:
+    if sys.version_info < (3, 10):
+        raise RuntimeError("需要 Python 3.10+，请先安装受支持的 Python。")
+    if not (ROOT / "pyproject.toml").is_file():
+        raise RuntimeError("缺少 pyproject.toml，请使用完整项目目录。")
     vpy = _venv_python()
-    if not vpy.exists():
-        _print(f"找不到虚拟环境解释器: {vpy}")
-        sys.exit(1)
+    if not VENV_DIR.exists():
+        _print(f"\n[1/4] 创建虚拟环境: {VENV_DIR}")
+        subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], cwd=ROOT, check=True)
+    else:
+        _print(f"\n[1/4] 复用虚拟环境: {VENV_DIR}")
+    if not vpy.is_file():
+        raise RuntimeError(f"虚拟环境不完整，找不到 {vpy}；请检查或手动重命名旧 .venv 后重试。")
+    # 旧环境可能绑定了已卸载的解释器，不能仅检查 python.exe 存在。
+    subprocess.run([str(vpy), "-c", "import sys; assert sys.version_info >= (3,10), 'Python 3.10+ required'"],
+                   cwd=ROOT, check=True)
+    pip_check = subprocess.run([str(vpy), "-m", "pip", "--version"], cwd=ROOT, check=False)
+    if pip_check.returncode:
+        _print("  修复虚拟环境中的 pip…")
+        subprocess.run([str(vpy), "-m", "ensurepip", "--upgrade"], cwd=ROOT, check=True)
 
-    _print(f"升级 pip（镜像: {PIP_INDEX_URL}）…")
-    _pip(vpy, "install", "--upgrade", "pip", "setuptools", "wheel")
-
-    if not REQ_PATH.exists():
-        _print(f"缺少 {REQ_PATH.name}")
-        sys.exit(1)
-
-    _print(f"安装依赖: {REQ_PATH.name} …")
-    _pip(vpy, "install", "-r", str(REQ_PATH))
-
-    _print('editable 安装本项目 (pip install -e ".[dev]" --no-build-isolation) …')
-    try:
-        _pip(vpy, "install", "-e", ".[dev]", "--no-build-isolation")
-    except subprocess.CalledProcessError as e:
-        _print(
-            f"editable 安装失败 (exit={e.returncode})，已跳过。"
-            "日常仍可用 python gui.py；稍后可手动："
-        )
-        _print(
-            f'  pip install -e ".[dev]" -i {PIP_INDEX_URL} --no-build-isolation'
-        )
-    _print("依赖安装完成。")
+    options = dict(index_url=index_url, fallback=fallback, timeout=timeout, retries=retries)
+    _print("[2/4] 准备构建工具（已满足版本时复用，不强制升级）…")
+    upgrade_args = ["--upgrade"] if upgrade else []
+    _pip(vpy, "install", *upgrade_args, "pip>=23", "setuptools>=64", "wheel", **options)
+    _print("[3/4] 安装项目与依赖（一次解析，优先 wheel，保留下载缓存）…")
+    project = str(ROOT) + ("[dev]" if dev else "")
+    _pip(vpy, "install", *upgrade_args, "--prefer-binary", "--no-build-isolation", "-e", project, **options)
+    _print("[4/4] 检查依赖兼容性…")
+    subprocess.run([str(vpy), "-m", "pip", "check"], cwd=ROOT, check=True)
+    _print("依赖安装与检查完成。")
 
 
 def print_pycharm_tips() -> None:
@@ -287,34 +301,50 @@ def print_pycharm_tips() -> None:
     _print("提醒：出 C++ 数据需要本机已安装 g++，并在 PATH 中。")
 
 
-def main() -> None:
-    os.chdir(ROOT)
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("必须为正整数")
+    return number
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="初始化配置与虚拟环境；--deps-only 可单独安装依赖")
+    parser.add_argument("--deps-only", action="store_true", help="仅安装依赖，不询问 API Key、不修改 .env")
+    parser.add_argument("--runtime-only", action="store_true", help="不安装 pytest 等开发依赖")
+    parser.add_argument("--upgrade", action="store_true", help="主动升级已安装的工具与直接依赖")
+    parser.add_argument("--index-url", default=os.environ.get("PIP_INDEX_URL") or PIP_INDEX_URL,
+                        help="指定 pip 索引；也可通过 PIP_INDEX_URL 设置")
+    parser.add_argument("--no-fallback", action="store_true", help="禁用默认镜像失败后的官方源回退")
+    parser.add_argument("--timeout", type=_positive_int, default=30, help="单次网络超时秒数（默认 30）")
+    parser.add_argument("--retries", type=_positive_int, default=2, help="网络重试次数（默认 2）")
+    args = parser.parse_args(argv)
+    if urlsplit(args.index_url).scheme not in {"https", "http"} or not urlsplit(args.index_url).hostname:
+        parser.error("--index-url 必须是有效的 HTTP(S) 索引地址")
     _print("ACM 出数据工具 — 环境初始化")
     _print(f"项目目录: {ROOT}")
-
-    chat_key, chat_base, chat_model = collect_chat_config()
-    embed = collect_embed_config()
-    write_env(chat_key, chat_base, chat_model, embed)
-
-    if _yes_no("是否现在创建虚拟环境并安装依赖？", default=True):
+    if not args.deps_only:
+        if not ENV_PATH.is_file() or _yes_no("已有 .env，是否重新配置模型？", default=False):
+            chat_key, chat_base, chat_model = collect_chat_config()
+            embed = collect_embed_config()
+            write_env(chat_key, chat_base, chat_model, embed)
+        else:
+            _print("保留已有 .env。")
+    install = args.deps_only or _yes_no("是否现在创建虚拟环境并安装依赖？", default=True)
+    if install:
         try:
-            ensure_venv_and_deps()
-        except subprocess.CalledProcessError as e:
-            _print(
-                f"安装失败 (exit={e.returncode})，请检查网络或手动:\n"
-                f"  pip install -r requirements.txt -i {PIP_INDEX_URL}\n"
-                f'  pip install -e ".[dev]" -i {PIP_INDEX_URL} --no-build-isolation'
+            ensure_venv_and_deps(
+                index_url=args.index_url, fallback=not args.no_fallback,
+                dev=not args.runtime_only, upgrade=args.upgrade,
+                timeout=args.timeout, retries=args.retries,
             )
-            sys.exit(e.returncode)
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+            _print(f"安装未完成：{exc}")
+            _print("检查网络、代理与 Python 版本后，可重新运行 python setup.py --deps-only。")
+            raise SystemExit(1) from None
+        print_pycharm_tips()
     else:
-        _print(
-            "已跳过依赖安装。可稍后手动:\n"
-            "  python -m venv .venv\n"
-            f"  pip install -r requirements.txt -i {PIP_INDEX_URL}\n"
-            f'  pip install -e ".[dev]" -i {PIP_INDEX_URL} --no-build-isolation'
-        )
-
-    print_pycharm_tips()
+        _print("已跳过依赖安装；稍后可执行 python setup.py --deps-only。")
 
 
 if __name__ == "__main__":

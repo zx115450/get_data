@@ -227,6 +227,7 @@ _VALIDATOR_GATE = """【validator 写法 · 硬政策】
 
 宽松读入骨架示例（有组数 T）：
 ```cpp
+#include <bits/stdc++.h>
 #include "testlib.h"
 using namespace std;
 int main(int argc, char* argv[]) {
@@ -248,6 +249,7 @@ int main(int argc, char* argv[]) {
 
 无规模头、读至 EOF 的骨架（禁止改成 while (!inf.eof())）：
 ```cpp
+#include <bits/stdc++.h>
 #include "testlib.h"
 using namespace std;
 int main(int argc, char* argv[]) {
@@ -267,12 +269,20 @@ int main(int argc, char* argv[]) {
 
 
 _GEN_INCLUDE_PAIR = """【include / namespace · 必须成对 · 禁止混用】
-gen.cpp 只选一套，#include 与 using 必须成对出现：
-  只用 testlib：#include "testlib.h" + using namespace std;
-  或只用 generator：#include "generator.h" + using namespace generator::all;
+文件头必须先写万能头，再写 testlib/generator（避免 unordered_set/vector 等缺头文件）：
+  #include <bits/stdc++.h>
+gen.cpp 再选一套，#include 与 using 必须成对：
+  testlib 套：#include "testlib.h" + using namespace std;
+  或 generator 套：#include "generator.h" + using namespace generator::all;
 禁止：只 include testlib.h 却写 generator::all；禁止两套混写。
 generator.h 已含 testlib，选 generator 时不要再 include testlib.h。
-validator.cpp 只用 #include "testlib.h" + using namespace std;，禁止 generator.h。
+validator.cpp：#include <bits/stdc++.h> + #include "testlib.h" + using namespace std;，禁止 generator.h。
+推荐完整头（testlib 套）：
+```cpp
+#include <bits/stdc++.h>
+#include "testlib.h"
+using namespace std;
+```
 """
 
 _GEN_API_GATE = """【generator.h 通用门禁 — 写错会编译失败】
@@ -291,12 +301,16 @@ setter/getter：name() 读、set_name(v) 写；edges()/nodes_weight() 只读；�
 """
 
 _GEN_OPT_TYPE_TEMPLATE = """【固定样板 · gen opt/type · 必抄 · 与 plan 冲突时以本块为准】
-文件头必须成对（二选一，禁止混）：#include "testlib.h" + using namespace std;
+文件头：先 #include <bits/stdc++.h>，再二选一（禁止混）：
+  #include "testlib.h" + using namespace std;
   或 #include "generator.h" + using namespace generator::all;
 【硬】必须有 int main(int argc, char* argv[])；registerGen / opt / type 分支全部在 main 内；
 以 return 0; 结束。禁止把 Agent 工具名（finish / write_gen / write_validate）写进 C++ 源码。
 registerGen 之后、任何 type 分支之前，一次性消费全部 opt（禁止只在 random 里读）：
 ```cpp
+#include <bits/stdc++.h>
+#include "testlib.h"
+using namespace std;
 int main(int argc, char* argv[]) {
     registerGen(argc, argv, 1);
     int seed = opt<int>("seed", 0);
@@ -351,10 +365,9 @@ plan 第 5/6 节是编码主规格；第 8 节仅为固定短模板（顺序提�
 """ + _GEN_API_GATE + """
 """ + _VALIDATOR_GATE + """
 工作规则：
-1. 用户消息已含计划、题面、标程、range.json 与失败日志。首轮不要 read_file 这些材料；直接 write_gen + write_validate。
-2. 【规格优先级】用户消息中的计划（尤其第 5/6/7 节；第 8 节为短模板）> range.json > 题面/标程。
-   题面/标程仅在与计划冲突时对照；禁止据此改 edge_cases 或推翻预算。
-   【API 例外】系统【rnd.next 合法签名】/固定样板 / generator.h API 硬门禁 > plan 中的伪代码调用。
+1. 用户消息已含计划、题面、标程、range.json 与失败日志。首轮不要 read_file 这些材料。
+2. 材料冲突按文首「材料权威」逐维度处理；计划第 5/6/7 节是构造/校验清单，不是合法性来源。
+   不得根据摘要或参考模板推翻原始题意。影响合法范围或构造语义的冲突应明确报告，禁止静默收窄数据。
 3. 【冲突原则 · 输入格式优先】若 plan 第 5 节要求 gen 打印答案/失败文案/完整构造解，
    而第 1 节输入格式或标程读入与此矛盾：以第 1 节 + 标程读入为准实现 gen（只打印输入字段），
    忽略第 5 节中的「输出答案」步骤；不必先判定「plan 是否混淆」。validator 仍按第 6 节校验【输入】。
@@ -364,10 +377,11 @@ plan 第 5/6 节是编码主规格；第 8 节仅为固定短模板（顺序提�
    拼完应保证 size/长度 == L。validate 报长度/pattern 上下界不符且该 type 声称满 L → 先查拼超/拼短。
 3c. 【多模式植入】random/小档若须放置 ≥2 个互不重叠定长片段：必须一次枚举合法 (p1,p2) 对再采；
    禁止先 rnd p1 再收集兼容 p2 的 pool（短串 pool 空 → n must be positive）。n=各模式长之和时特判拼接。
-4. 读完 plan 后按第 5/6/8 节直接 write_gen + write_validate（可并行，各自完整 content）。禁止重复读 gen_plan.md。
-   【首轮禁止空读】首轮没有 gen.cpp / validator.cpp：禁止写入前读它们。
-   【双产物 · 硬】首轮应同轮写出 gen 与 validator。若系统提示「缺少 validator」：
-   下一工具必须是 write_validate（完整源码），禁止为「再优化」重写已编译成功的 gen；缺 gen 时对称。
+4. 【写入顺序 · 防截断】按第 5/6/8 节编码。edge_cases≥4 或有多测时：
+   首轮只 write_gen（短而全、含全部 edge 分支）；编译成功后再 write_validate。
+   禁止首轮并行两个大 content（易触发工具 JSON 截断 → recovered 缺后半分支）。
+   edge≤3 且 gen 很短时可同轮并行。禁止重复读 gen_plan.md；首轮禁止写入前读 gen/validator。
+   【双产物】gen 已成功、系统提示缺 validator → 下一工具必须 write_validate；缺 gen 时对称。
 5. include / namespace 必须成对（见上方【include / namespace】）；registerGen / API 按 plan；
    opt/type 必须用上方【固定样板】（plan 若写 int type / 缺省样板，以样板为准）。
 6. 【type 必须是 string】严格按固定样板；并用 if (type == \"random\") / else if (type == \"…\")。
@@ -379,11 +393,11 @@ plan 第 5/6 节是编码主规格；第 8 节仅为固定短模板（顺序提�
    Tree/Chain/Flower 并列非继承：禁止 f(unweight::Tree&) 收 Chain/Flower；复用用 auto&/template 或分支内联。
 8. validator 按 plan 第 6 节清单实现（ensuref 或 read* + skipBlanks + readEof；inf.strict=false）；
    无规模头读至 EOF 必须 while (!inf.seekEof())，禁止 while (!inf.eof())。
-9. 【硬门禁】只允许写一轮完整 gen.cpp + validator.cpp（可同轮并行 write_gen + write_validate）。
+9. 【硬门禁】gen 与 validator 各完整写一轮（推荐分两步；短题可同轮并行）。
    写入编译成功后，系统会自动跑 run_self_check(fast)；不要在未自检前连续多次 write。
    一侧已成功、另一侧缺失时：只写缺失侧；系统会对「重写已成功侧」直接 ERROR。
 10. 【content】严格遵守 WRITE_CONTENT_GATE：功能不可省略、源码必须完整；鼓励短代码；
-    截断/空 content 必须立刻整份重写。全部 edge_cases 与 constraints 不得遗漏。
+    截断/空 content 必须立刻整份重写（只重写失败侧）。全部 edge_cases 与 constraints 不得遗漏。
 11. 【复杂度 / gen≤5s / 分层状态】严格按 gen_plan 第 4/5/7 节：小中档多样、大档与打满上界的 edge ≤K；
     禁止 O(n^2) 建边池；禁止最大档默认每条输入一个新状态；plan 的 K 过大时大档仍按 ≤500 实现。
 12. 自检 OK → finish；FAIL → 只允许再修正一轮完整源码（仍须完整 content），修正不得偏离 plan 策略
@@ -661,7 +675,7 @@ REVIEWER_WORKFLOW = """审查流程：
    - 覆盖：range.json 中 edge_cases 的每个名字，gen.cpp 都有对应分支；有默认 random 分支；启用特殊样例时 gen_special.cpp 是否存在且能生成合法输入。
    - 分层：是否使用 --index/--count 做规模分层，同时覆盖小数据和大数据（接近上界）。
    - 合法性：用 run_validate 验证生成的输入；run_std 验证标程能正常读取并输出。
-   - 随机性：使用 testlib 的 rnd 而非 clock()/rand()/std::shuffle(..., rnd)。
+   - 随机性：使用 testlib 的 rnd 而非 clock()/rand()/std::shuffle(..., rnd)/rnd.shuffle(...)（random_t 无 shuffle）；打乱用 for+swap+rnd.next(0,i)。
 3. 把你发现的问题按优先级列出，并给出具体修改建议。
 4. 若未发现严重问题，报告 "OK"；否则列出 MUST_FIX（必须修）和 SHOULD_FIX（建议修）。
 5. 调 finish(summary)。
@@ -792,10 +806,16 @@ n must be positive→lo≤hi；TIMEOUT→有限域与解轴；未编译→整份
 """
 
 
-def select_repair_gates(failure_text: str) -> str:
-    """只返回与本次失败日志相关的门禁，不贴整份手册。"""
+def select_repair_gates(failure_text: str, *, category: str | None = None) -> str:
+    """结构化路由优先；旧调用未提供 category 时兼容关键词选择。"""
     text = failure_text or ""
     low = text.lower()
+    if category == "content":
+        return "【本轮门禁 · content】只整份重写失败文件；完整源码与原构造语义保持一致，不改已成功侧。"
+    if category == "performance":
+        return _GATE_TIMEOUT
+    if category == "contract":
+        return _GATE_OPT
 
     def hit(*keys: str) -> bool:
         return any(key.lower() in low or key in text for key in keys)
@@ -852,7 +872,7 @@ SPECIAL_CODER_PROMPT = """你是 ACM 特殊样例生成器编码专家。任务�
 - 输出格式、CLI（--seed/--type/--index/--count）、constraints 注册方式必须与 gen.cpp 一致。
 - --type 形如 special:<scheme_id>（也可能是 special_samples）；按 type 分支构造对应方案。
 - 必须保证 must_hold；并由 check_special 判定（成立 exit 0，否则 exit 1 + stderr 原因）。
-- 追加新方案时保留已有 gen_special 分支；check_special 应覆盖当前所有方案性质（或按 type 分支判定）。
+- 追加新方案时保留已有 gen_special 分支；check_special 从输入本身验证性质，不依赖未传入的 type 参数。
 - 用现有 validator 校验合法性，不要放宽或改写 validator。
 - 【禁止平凡退化】空集合、端点重合、长度 0/1 让性质平凡成立 → check_special 必须判 FAIL。
 - construct_hint 若已给出具体参数，以其为骨架，再用 index 做受控变化。

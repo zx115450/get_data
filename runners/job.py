@@ -48,7 +48,7 @@ def _run_job_impl(
     special_samples_count: int = 1,
     auto_discover_special: bool = False,
     skip_resume: bool = False,
-) -> None:
+) -> dict[str, Any] | None:
     """run_job 的实际实现：按阶段调用 runners 子模块。"""
     builtin_checker = (builtin_checker or "").strip().lower()
     if builtin_checker and builtin_checker not in tools.BUILTIN_CHECKERS:
@@ -62,6 +62,17 @@ def _run_job_impl(
     sources_zip_path = job_dir / "sources.zip"
     checker_zip_path = job_dir / "checker.zip"
     range_file = job_dir / "range.json"
+    request_fingerprint = resume.generation_fingerprint({
+        "std_code": std_code, "lang": lang,
+        "problem_statement": problem_statement, "data_range_desc": data_range_desc,
+        "output_desc": output_desc, "problem_type": problem_type,
+        "range_json": range_json, "special_judge": special_judge,
+        "builtin_checker": builtin_checker, "gen_user_hint": gen_user_hint,
+        "special_samples_desc": special_samples_desc,
+        "special_samples_count": special_samples_count,
+        "auto_discover_special": auto_discover_special,
+    })
+    resume.save_request_fingerprint(job_dir, request_fingerprint)
 
     # 落盘题面/输入/输出（与 std 一起，关闭 GUI 或历史回载用）
     scaffold.save_problem_workspace(
@@ -148,6 +159,7 @@ def _run_job_impl(
             job, job_dir, problem_statement, std_code, lang,
             lookback=3,
             prefer_parent_id=prefer_parent or None,
+            request_fingerprint=request_fingerprint,
         )
 
     # 父任务已成功：只挂 zip，整条流水线直接结束
@@ -163,7 +175,7 @@ def _run_job_impl(
             job,
             f"【完成】已复用成功任务 {parent_id} 的数据包，未重新 Plan / 写 gen / 出数",
         )
-        return
+        return resume_info
 
     # 1) 准备标程
     job_store.add_progress(job, f"【阶段 1/5】准备标程 (lang={lang})")
@@ -221,7 +233,7 @@ def _run_job_impl(
         if auto_discover_special:
             range_json["auto_discover_special"] = True
 
-    stmt_plain, task, preset, output_plain, std_for_prompt = agent.prepare_prompts(
+    context = agent.prepare_generation_context(
         problem_statement, data_range_desc, output_desc, std_code, lang,
         eff_type, eff_type, range_json, resume_failure_block, job_dir, job,
         gen_user_hint=gen_user_hint,
@@ -229,16 +241,15 @@ def _run_job_impl(
         special_samples_count=special_samples_count,
         auto_discover_special=auto_discover_special,
     )
+    stmt_plain = context.statement
+    output_plain = context.output_description
+    std_for_prompt = context.std_for_prompt
     summary, eff_type = agent.run_gen_agent(
-        job, job_dir, task, eff_type, range_json or preset, resume_info, on_event,
-        stmt_plain=stmt_plain, std_code=std_code, resume_failure_block=resume_failure_block,
-        gen_user_hint=gen_user_hint,
+        job, job_dir, "", eff_type, range_json, resume_info, on_event,
+        context=context,
         special_samples_desc=special_samples_desc,
         special_samples_count=special_samples_count,
         auto_discover_special=auto_discover_special,
-        output_plain=output_plain,
-        std_for_prompt=std_for_prompt,
-        lang=lang,
     )
     # 续跑路径可能返回字符串，统一为列表便于下游处理
     if isinstance(eff_type, str):
@@ -254,11 +265,6 @@ def _run_job_impl(
         produced = json.loads(range_file.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         raise RuntimeError(f"Agent 产出的 range.json 不是合法 JSON: {e}")
-    # 以 Range Agent 审核后的磁盘文件为准，不再用 GUI preset 覆盖
-    if preset is not None:
-        job_store.add_progress(
-            job, "提示: 曾有 GUI range 候选，最终以 Range Agent 审核后的磁盘 range.json 为准",
-        )
     if eff_type:
         produced["problem_type"] = produced.get("problem_type") or eff_type
     produced["std_cmd"] = std_cmd
@@ -350,7 +356,7 @@ def run_job(job: job_store.Job, std_code: str, lang: str,
     range_file = job_dir / "range.json"
     cancelled = False
     try:
-        _run_job_impl(
+        return _run_job_impl(
             job, std_code, lang,
             problem_statement, data_range_desc,
             problem_type,

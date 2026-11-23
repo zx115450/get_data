@@ -6,10 +6,15 @@ from typing import Any
 
 from agent import prompts, tools
 from agent.core import run as agent_run
+from agent.tools.self_check import _clear_out_pairs
 from agent.llm import chat_text
+from agent.verification import VerificationRecord, capture_verification, matching_fast_result
 from storage import job_store
 from knowledge.few_shots import get_few_shot_rag
 from runners.adaptive import adaptive_steps
+from agent.budget import CodingBudget, coding_budget_scope
+from runners.repair import FailureReport, execute_repairs
+from runners.context import GenerationContext
 from runners.prompts import (
     build_coder_rewrite_task,
     build_gen_fixer_task,
@@ -55,6 +60,8 @@ _GEN_SELF_CHECK_ARGS = {"skip_special": True}
 GEN_TOOL_SCHEMAS = GEN_FIXER_TOOL_SCHEMAS
 
 PLAN_FILE = "gen_plan.md"
+# 与 gen_plan.md 成对：记录生成该 plan 时的 range 指纹；指纹未变则不重跑 Planner
+PLAN_RANGE_FP_FILE = "gen_plan.range_fp"
 
 
 def _log_self_check(job, result: str, prefix: str = "自检结果") -> None:
@@ -72,11 +79,6 @@ def _log_self_check(job, result: str, prefix: str = "自检结果") -> None:
         job_store.add_progress(
             job, f"{prefix}: {tools.format_self_check_for_progress(text)}"
         )
-
-
-def _is_timeout_or_memory_fail(text: str) -> bool:
-    t = (text or "").lower()
-    return "timeout" in t or "memory_limit" in t
 
 
 def _extract_range_plain(task: str) -> str:
@@ -112,6 +114,44 @@ def _range_core_signature(data: dict) -> str:
         "edge_cases": data.get("edge_cases") or [],
         "special_constraints": data.get("special_constraints") or [],
         "count": data.get("count"),
+    }
+    return json.dumps(core, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _plan_range_fingerprint(data: dict | None) -> str:
+    """决定 gen_plan 是否仍有效的 range 指纹。
+
+    不含 count（只改样例数不应逼着重写 plan）；
+    constraints 只保留名/type/min/max/decimals，忽略无关噪声字段。
+    """
+    if not isinstance(data, dict):
+        return ""
+    cons_in = data.get("constraints") or {}
+    cons_out: dict[str, dict] = {}
+    if isinstance(cons_in, dict):
+        for k, v in cons_in.items():
+            if isinstance(v, dict):
+                cons_out[str(k)] = {
+                    "type": v.get("type"),
+                    "min": v.get("min"),
+                    "max": v.get("max"),
+                    "decimals": v.get("decimals"),
+                }
+            elif isinstance(v, (list, tuple)) and len(v) >= 2:
+                cons_out[str(k)] = {"min": v[0], "max": v[1]}
+            else:
+                cons_out[str(k)] = {"raw": v}
+    edges = data.get("edge_cases") or []
+    if not isinstance(edges, list):
+        edges = []
+    specs = data.get("special_constraints") or []
+    if not isinstance(specs, list):
+        specs = []
+    core = {
+        "problem_type": data.get("problem_type") or "",
+        "constraints": cons_out,
+        "edge_cases": sorted(str(x) for x in edges),
+        "special_constraints": sorted(str(x) for x in specs),
     }
     return json.dumps(core, ensure_ascii=False, sort_keys=True, default=str)
 
@@ -431,7 +471,7 @@ def _build_special_samples_block(
     return ""
 
 
-def prepare_prompts(
+def prepare_generation_context(
     problem_statement: str,
     data_range_desc: str,
     output_desc: str,
@@ -447,12 +487,8 @@ def prepare_prompts(
     special_samples_desc: str = "",
     special_samples_count: int = 1,
     auto_discover_special: bool = False,
-) -> tuple[str, str, dict | None, str, str]:
-    """准备文本并返回 (stmt_plain, task, preset, output_plain, std_for_prompt)。
-
-    task 供 Coder 使用，不含完整 few-shot；压缩要点在 Plan 阶段单独注入。
-    problem_type / eff_type 保留入参以兼容调用方（题型在 run_gen_agent 内再解析）。
-    """
+) -> GenerationContext:
+    """准备阶段共享材料；不把后续需要的字段藏进拼接后的 task。"""
     _ = (eff_type, problem_type)  # 兼容签名；few-shot 改由 Planner 消费
     try:
         stmt_plain = simplify_text(problem_statement or "", kind="statement")
@@ -480,21 +516,6 @@ def prepare_prompts(
         raw_stmt = raw_stmt[:3000] + "\n\n...（原始题面过长，中间省略）...\n\n" + raw_stmt[-2000:]
     if len(raw_range) > 3000:
         raw_range = raw_range[:1500] + "\n\n...（原始范围描述过长，中间省略）...\n\n" + raw_range[-1000:]
-    original_ref_block = ""
-    if raw_stmt.strip() or raw_range.strip():
-        original_ref_block = (
-            "\n\n【原始题面 / 范围描述（未简化，供参考）】\n"
-            f"{raw_stmt}\n\n{raw_range}\n"
-            "以上原始文本可能与简化版有差异，若冲突请优先以原始文本为准。"
-        )
-
-    output_block = ""
-    if output_plain.strip():
-        output_block = (
-            f"\n\n【输出描述】\n{output_plain}\n"
-            "写 gen.cpp 时请确保输出格式与上述描述一致。"
-        )
-
     std_for_prompt = std_code
     if len(std_for_prompt) > 12000:
         std_for_prompt = (
@@ -503,14 +524,12 @@ def prepare_prompts(
             + std_code[-4000:]
         )
         job_store.add_progress(job, f"标程过长({len(std_code)}字)，喂给 Agent 的文本已截断；run_std 仍用完整标程")
-    std_block = build_std_block(std_for_prompt, lang)
 
     struct_hint_block = scan_structural_hints(stmt_plain) or scan_structural_hints(problem_statement or "")
     if struct_hint_block:
         job_store.add_progress(job, "检测到题面特殊结构约束，已注入针对性提醒")
 
-    # few-shot 压缩要点只喂 Planner；range 每轮由 Range Agent 审核/重写，不再把 GUI 方案锁死为 preset
-    preset = None
+    # few-shot 只喂 Planner；Range 每轮审核/重写，不把 GUI 方案锁死为 preset。
     special_block = _build_special_samples_block(
         special_samples_desc, special_samples_count,
         already_in_range=bool(range_json is not None and isinstance(range_json, dict) and range_json.get("constraints")),
@@ -542,34 +561,29 @@ def prepare_prompts(
                 f"type={candidate.get('problem_type') or '-'} "
                 f"edge_cases={candidate.get('edge_cases')}",
             )
-    range_block = (
-        "\n\n【range 流程】每次开始生成都会跑 Range Agent："
-        "有已有 range.json 则先审核（合理复用 / 不合理重写），无则新建。"
-        "最终以审核后的 range.json 为准编写 gen/validator。"
-        f"{special_block}"
+    return GenerationContext(
+        statement=stmt_plain,
+        range_description=range_plain,
+        output_description=output_plain,
+        std_source=std_code,
+        std_for_prompt=std_for_prompt,
+        lang=lang,
+        original_statement=raw_stmt,
+        original_range=raw_range,
+        user_requirements=gen_user_hint,
+        special_note=special_block,
+        structural_hints=struct_hint_block,
+        resume_failure=resume_failure_block,
     )
 
-    gen_hint_block = ""
-    if (gen_user_hint or "").strip():
-        gen_hint_block = (
-            "\n\n【用户提示词 · 造数据注意事项】\n"
-            f"{gen_user_hint.strip()}\n"
-            "以上为用户对数据生成的额外要求，写 gen.cpp / validator.cpp 与 range.json 时请务必遵守。\n"
-        )
 
-    task = (
-        f"请为下面的算法题生成测试数据。\n\n"
-        f"【题面】（已自动简化为纯文本）\n{stmt_plain}\n\n"
-        f"【数据范围描述】\n{range_plain}\n"
-        f"{output_block}"
-        f"{original_ref_block}"
-        f"{std_block}"
-        f"{range_block}"
-        f"{gen_hint_block}"
-        f"{struct_hint_block}"
-        f"{resume_failure_block}"
+def prepare_prompts(*args, **kwargs) -> tuple[str, str, dict | None, str, str]:
+    """兼容旧 tuple 入口；新调用应直接传递 GenerationContext。"""
+    context = prepare_generation_context(*args, **kwargs)
+    return (
+        context.statement, context.render_fallback_task(), None,
+        context.output_description, context.std_for_prompt,
     )
-    return stmt_plain, task, preset, output_plain, std_for_prompt
 
 
 # 计划篇幅：每节行数上限见 agent.prompts.stages.GEN_PLAN_SECTION_LINE_CAPS
@@ -588,6 +602,34 @@ def _truncate_for_ref(text: str, head: int, tail: int, label: str) -> str:
         + f"\n\n...（{label}已截断，完整策略见 gen_plan.md）...\n\n"
         + t[-tail:]
     )
+
+
+def _coder_plan_excerpt(plan_text: str, max_chars: int = 2800) -> str:
+    """压缩重复对照章节；max_chars 是软目标，不能靠删实现规格达标。
+
+    第 3/4 节的多测与分层、第 5/6/7 节的 edge/validator/预算均不可截断。
+    不认识的计划格式原样保留，避免首尾摘要丢掉中间的关键分支。
+    """
+    text = (plan_text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    header_re = re.compile(r"^(?:#{1,3}\s*)?([1-8])[\.、．]\s+\S", re.M)
+    matches = list(header_re.finditer(text))
+    if [int(m.group(1)) for m in matches] != list(range(1, 9)):
+        return text
+    parts = [text[:matches[0].start()].strip()]
+    for i, match in enumerate(matches):
+        num = int(match.group(1))
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        section = text[match.start():end].rstrip()
+        # 第 2 节范围由完整 range.json 兜底；第 8 节是系统提示已有的固定模板。
+        if num in {2, 8}:
+            lines = section.splitlines()
+            section = "\n".join(lines[:2])
+            if len(lines) > 2:
+                section += f"\n…（第{num}节重复对照已压缩，以 range.json / 系统固定样板为准）"
+        parts.append(section)
+    return "\n\n".join(part for part in parts if part)
 
 
 def _build_planner_task(
@@ -611,7 +653,7 @@ def _build_planner_task(
     if (special_samples_desc or "").strip():
         special_note = (
             f"\n\n【特殊样例说明】range.json 含 special_samples_desc（{special_samples_count} 组），"
-            "count 已包含这些组；edge_cases 不要写 special_samples；"
+            "count 仅为常规组数，特殊组由后续按方案叠加；edge_cases 不要写 special_samples；"
             "本 plan 只规划 gen.cpp / validator.cpp，不要规划 gen_special.cpp。"
         )
     gen_hint_block = ""
@@ -715,6 +757,48 @@ def _plan_looks_complete(plan_text: str) -> bool:
     )
 
 
+def _plan_is_usable(plan_text: str) -> bool:
+    """是否可交给 Coder，无需 LLM 整份重写。
+
+    比 _plan_looks_complete 松：只要有 8 节骨架 + include/validator 信号 + 基本规模/K 线索即可。
+    缺「小档/中档」用词等不应逼着连补两轮 plan。
+    """
+    if not plan_text or len(plan_text.strip()) < 120:
+        return False
+    text = plan_text.lower()
+    if not all(h in text for h in ("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.")):
+        return False
+    has_include = (
+        "testlib" in text
+        or "generator.h" in text
+        or "#include" in text
+        or "include" in text
+    )
+    has_val = (
+        "readeof" in text
+        or "ensuref" in text
+        or "validator" in text
+        or "校验" in plan_text
+        or "skipblanks" in text
+    )
+    has_scale_hint = bool(
+        re.search(r"(小档|中档|大档|分层|index\s*/\s*3|有限域|复用|K\s*[=≤＜<]\s*\d+)", plan_text, re.I)
+        or ("复杂度" in plan_text)
+        or ("o(" in text)
+    )
+    # 假预算 / 过大 K：仍视为不可用，值得补一轮
+    k_vals = [int(x) for x in re.findall(r"K\s*[=≤＜<]\s*(\d+)", plan_text, flags=re.I)]
+    if any(k > 5000 for k in k_vals):
+        return False
+    if re.search(
+        r"(理论全集|与(?:输出)?规模同阶|刚好(?:装进|在\s*K)|K\s*[=≤＜<]\s*(?:数组|上界))",
+        plan_text,
+        re.I,
+    ):
+        return False
+    return has_include and has_val and has_scale_hint
+
+
 def _plan_sections_over_cap(plan_text: str) -> list[int]:
     from agent.prompts.stages import GEN_PLAN_SECTION_LINE_CAPS, sections_over_line_cap
 
@@ -734,41 +818,73 @@ def _build_coder_task(
     special_samples_count: int = 1,
     plan_text: str = "",
 ) -> str:
-    """构造 Coder 的用户消息：计划、题面、标程、失败日志。规则在系统提示里。"""
-    stmt_ref = _truncate_for_ref(stmt_plain, 450, 250, "题面")
-    range_ref = _truncate_for_ref(range_plain, 300, 150, "范围描述")
-    std_ref = _truncate_for_ref(std_for_prompt, 500, 400, "标程")
+    """构造 Coder 的用户消息：计划、题面、标程、失败日志。规则在系统提示里。
+
+    控制用户消息体积：压缩 plan / range.json，避免挤占 completion 导致 write_gen JSON 截断。
+    """
+    stmt_ref = _truncate_for_ref(stmt_plain, 350, 150, "题面")
+    # range.json 已是权威；范围描述只留极短对照
+    range_ref = _truncate_for_ref(range_plain, 180, 80, "范围描述")
+    std_ref = _truncate_for_ref(std_for_prompt, 400, 300, "标程")
     output_ref = (output_plain or "").strip()
-    if len(output_ref) > 400:
-        output_ref = output_ref[:400] + "\n...（输出描述已截断）..."
+    if len(output_ref) > 280:
+        output_ref = output_ref[:280] + "\n...（输出描述已截断）..."
+
+    edges = list((range_json or {}).get("edge_cases") or [])
+    n_edge = len(edges)
+    has_multi = any(
+        str(k).lower() == "t"
+        for k in ((range_json or {}).get("constraints") or {})
+    ) or (
+        "multi_test" in (
+            eff_type if isinstance(eff_type, list)
+            else [x.strip() for x in str(eff_type or "").split(",") if x.strip()]
+        )
+    )
+    write_order = (
+        "【写入顺序】edge≥4 或多测：先只 write_gen（短而全、含全部 edge），成功后再 write_validate；"
+        "禁止首轮并行两大段 content（防工具 JSON 截断）。\n"
+        if (n_edge >= 4 or has_multi)
+        else "【写入顺序】可同轮 write_gen+write_validate，但各自 content 必须完整且宜短。\n"
+    )
 
     type_label = ", ".join(eff_type) if isinstance(eff_type, list) else (eff_type or "")
-    parts = ["请按系统提示，把计划实现为 gen.cpp 与 validator.cpp。\n"]
+    parts = [
+        "请按系统提示，把计划实现为 gen.cpp 与 validator.cpp。\n",
+        write_order,
+    ]
     if type_label:
         parts.append(f"题型: {type_label}\n")
+    if edges:
+        parts.append("edge_cases（须全部有 type 分支）: " + ", ".join(edges) + "\n")
     if (resume_failure_block or "").strip():
         block = resume_failure_block
         if not block.endswith("\n"):
             block += "\n"
         parts.append(block)
     if (gen_user_hint or "").strip():
+        hint = gen_user_hint.strip()
+        if len(hint) > 600:
+            hint = hint[:400] + "\n…\n" + hint[-150:]
         parts.append(
             "【用户提示词 · 造数据注意事项】\n"
-            + gen_user_hint.strip()
+            + hint
             + "\n以上为用户对数据生成的额外要求，编码时请务必遵守。\n"
         )
-    if (plan_text or "").strip():
-        parts.append("【计划】\n" + plan_text.strip() + "\n")
+    plan_excerpt = _coder_plan_excerpt(plan_text)
+    if plan_excerpt:
+        parts.append("【计划】\n" + plan_excerpt + "\n")
     if stmt_ref:
         parts.append("【题面】\n" + stmt_ref)
     if range_ref:
         parts.append("\n【数据范围】\n" + range_ref)
     if output_ref:
         parts.append("\n【输出描述】\n" + output_ref)
+    # 紧凑 JSON：少空白，给 completion 让路
     parts.append(
         "\n【range.json】\n```json\n"
-        + json.dumps(range_json, ensure_ascii=False, indent=2)
-        + "```\n"
+        + json.dumps(range_json, ensure_ascii=False, separators=(",", ":"))
+        + "\n```\n"
     )
     if std_ref:
         parts.append("\n【标程】\n```\n" + std_ref + "\n```")
@@ -777,67 +893,27 @@ def _build_coder_task(
             "\n【特殊样例说明】"
             + str(special_samples_count)
             + " 组\n"
-            + special_samples_desc.strip()
+            + special_samples_desc.strip()[:400]
         )
     return "\n".join(parts)
 
 
 
-def _classify_self_check_error(self_check_result: str) -> str:
-    """判断自检失败属于局部问题还是结构性问题。
-
-    返回："local" 或 "structural"
-    """
-    text = (self_check_result or "").lower()
-
-    structural_signals = [
-        "timeout",
-        "memory_limit",
-        "unused key",
-        "registergen",
-        "read eof",
-        "ensuref",
-        "missing",
-        "no edge",
-        "edge_case",
-    ]
-    local_signals = [
-        "off-by-one",
-        "range error",
-        "wrong format",
-        "trailing",
-        "space",
-        "expected",
-    ]
-    structural_score = sum(1 for s in structural_signals if s in text)
-    local_score = sum(1 for s in local_signals if s in text)
-
-    # 大量 FAIL 行也视为结构性
-    fail_count = text.count("fail")
-    if fail_count >= 6:
-        structural_score += 1
-    if structural_score > local_score:
-        return "structural"
-    return "local"
+def _run_coding_stage(task: str, *, budget: CodingBudget | None = None, **kwargs) -> tuple[str, VerificationRecord | None]:
+    """保留摘要兼容接口，记录真实 fast 凭证，并可加入整条编码链共享预算。"""
+    if budget is not None:
+        with coding_budget_scope(budget):
+            return _run_coding_stage(task, **kwargs)
+    with capture_verification() as capture:
+        summary = agent_run(task, **kwargs)
+    return summary, capture.record
 
 
-def _needs_coder_rewrite(
-    self_check_result: str,
-    fixer_attempts: int,
-    max_fixer_attempts: int,
-) -> bool:
-    """是否应带提示重开 Coder 重写骨架。
-
-    触发条件：
-    - 已用尽 Fixer 次数；或
-    - 自检错误被判定为结构性问题（且 Fixer 至少已尝试 2 次）。
-    """
-    if fixer_attempts >= max_fixer_attempts:
-        return True
-    cls = _classify_self_check_error(self_check_result)
-    if cls == "structural" and fixer_attempts >= 2:
-        return True
-    return False
+def _verify_coding_stage(record: VerificationRecord | None) -> str:
+    result = matching_fast_result(record)
+    if result is not None:
+        return result
+    return tools.run_self_check(fast_mode=True, **_GEN_SELF_CHECK_ARGS)
 
 
 def run_gen_agent(
@@ -858,6 +934,7 @@ def run_gen_agent(
     output_plain: str = "",
     std_for_prompt: str = "",
     lang: str = "cpp",
+    context: GenerationContext | None = None,
 ) -> tuple[str, str]:
     """启动 Range/Gen Agent。Plan-and-Execute：先写 gen_plan.md，再按 plan 写代码。
 
@@ -868,7 +945,18 @@ def run_gen_agent(
     """
     from knowledge.few_shots import normalize_problem_type
 
-    range_plain = _extract_range_plain(task)
+    if context is not None:
+        stmt_plain = context.statement
+        range_plain = context.range_description
+        output_plain = context.output_description
+        std_code = context.std_source
+        std_for_prompt = context.std_for_prompt
+        lang = context.lang
+        gen_user_hint = context.user_requirements
+        resume_failure_block = context.resume_failure
+    else:
+        # 仅兼容旧调用；正式流水线不再从消息标签反向解析材料。
+        range_plain = _extract_range_plain(task)
 
     # ---- 分析用户提示词：自动判断意图并提取后续阶段素材 ----
     hint_analysis: dict[str, Any] = {}
@@ -988,18 +1076,48 @@ def run_gen_agent(
         restore_good_snapshot(job_dir)
         job_store.add_progress(job, "已还原 gen/validator 好版本快照")
 
-    # ---- Plan 阶段：单次纯文本生成 gen_plan.md（复用时若已有 plan 则跳过）----
+    # ---- Plan 阶段：能复用就不重写；最多补一轮 ----
     plan_path = job_dir / PLAN_FILE
-    # range 被重写后旧 plan 可能过期，强制重做 Plan
-    if plan_path.is_file() and not range_reused:
-        try:
-            plan_path.unlink()
-            job_store.add_progress(job, "【Plan】range 已重写，清除旧 gen_plan.md")
-        except OSError as e:
-            job_store.add_progress(job, f"【Plan】清除旧 gen_plan.md 失败: {e}")
+    plan_fp_path = job_dir / PLAN_RANGE_FP_FILE
+    new_fp = _plan_range_fingerprint(range_json or {})
+
+    keep_plan = False
+    plan_body = ""
     if plan_path.is_file():
-        job_store.add_progress(job, "检测到已有 gen_plan.md，跳过 Plan 阶段")
+        old_fp = ""
+        try:
+            plan_body = plan_path.read_text(encoding="utf-8").strip()
+            if plan_fp_path.is_file():
+                old_fp = plan_fp_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            plan_body = ""
+        # 已记录指纹时以它为准：Range 审核通过不能覆盖明确不匹配的旧指纹。
+        # 无指纹的旧任务，仅在本轮 range 完全复用时兼容沿用。
+        if plan_body and ((old_fp == new_fp and old_fp) or (not old_fp and range_reused)):
+            keep_plan = True
+            why = "range 复用" if range_reused else "range 指纹未变（约束/edge 未改）"
+            job_store.add_progress(job, f"【Plan】保留已有 gen_plan.md（{why}）")
+        else:
+            plan_body = ""
+            try:
+                plan_path.unlink()
+                if plan_fp_path.is_file():
+                    plan_fp_path.unlink()
+                job_store.add_progress(
+                    job,
+                    "【Plan】range 的约束/edge/题型已变，清除旧 gen_plan.md",
+                )
+            except OSError as e:
+                job_store.add_progress(job, f"【Plan】清除旧 gen_plan.md 失败: {e}")
+
+    if keep_plan and plan_path.is_file():
         plan_summary = "复用已有 gen_plan.md"
+        # 指纹文件缺失时补写，方便下次续跑
+        if new_fp and not plan_fp_path.is_file():
+            try:
+                plan_fp_path.write_text(new_fp, encoding="utf-8")
+            except OSError:
+                pass
     else:
         planner_few_shot = _build_planner_few_shot_block(
             job, typ, stmt_plain, range_plain, std_code,
@@ -1026,16 +1144,18 @@ def run_gen_agent(
             plan_text = ""
             job_store.add_progress(job, f"【Plan】Planner 调用失败: {type(e).__name__}: {e}")
 
-        # 太短/缺关键小节：补一次完整但仍然简短的版本
-        if not _plan_looks_complete(plan_text):
-            job_store.add_progress(job, "【Plan】首次计划不完整，补一次可执行完整版")
+        # 仅当「不可用」时补一轮（不再用过严的 looks_complete 连逼两轮）
+        if plan_text.strip() and not _plan_is_usable(plan_text):
+            job_store.add_progress(job, "【Plan】首次计划不可用，补一次可执行版（最多一轮）")
             multi_retry = ""
             from knowledge.few_shots import normalize_problem_types
             typ_has_multi = (
                 (isinstance(typ, list) and "multi_test" in typ)
                 or (isinstance(typ, str) and typ == "multi_test")
             )
-            range_types = normalize_problem_types(range_json.get("problem_type") if isinstance(range_json, dict) else None)
+            range_types = normalize_problem_types(
+                range_json.get("problem_type") if isinstance(range_json, dict) else None
+            )
             range_has_multi = "multi_test" in range_types
             if typ_has_multi or (
                 isinstance(range_json, dict)
@@ -1051,64 +1171,79 @@ def run_gen_agent(
                 )
             ):
                 multi_retry = (
-                    "\n【分布硬约束】第 4/8 节必须写清本题组数/规模/数值轴（名从 constraints 来，"
-                    "不一定叫 t/n/ai）的小中大【全组合】"
-                    "（bA=i%3，bB=(i/3)%3 规模硬约定，bC=(i/9)%3）；"
-                    "禁止 random 恒组数=1；禁止数值全程打满；有 sum 时禁止双顶格。"
+                    "\n【分布硬约束】第 4/8 节必须写清本题组数/规模/数值轴（名从 constraints 来）"
+                    "的小中大【全组合】（bA=i%3，bB=(i/3)%3 规模硬约定）；"
+                    "禁止 random 恒组数=1；有 sum 时禁止双顶格。"
                 )
             retry_prompt = (
                 f"{user_prompt}\n\n"
-                "【上次计划不完整】请按系统提示重写：8 个小节都要有，"
-                "每节不超过行数上限，把决策写死。"
+                "【上次计划不可用】请按系统提示重写：8 个小节都要有，"
+                "写死分层/K/edge 与 include；每节不超过行数上限。"
                 f"{multi_retry}"
             )
             try:
-                plan_text = chat_text(system_prompt, retry_prompt, temperature=0.3)
+                plan_text = chat_text(system_prompt, retry_prompt, temperature=0.25)
             except Exception as e:
                 job_store.add_progress(job, f"【Plan】Planner 补写失败: {type(e).__name__}: {e}")
-
-        # 补写后仍不完整：再补一次（避免把 K=数组上限等假预算交给 Coder）
-        if plan_text.strip() and not _plan_looks_complete(plan_text):
-            job_store.add_progress(job, "【Plan】补写后仍不完整，再补一次（强制 K≤500 分层）")
-            retry2 = (
-                f"{user_prompt}\n\n"
-                "【上次计划仍不合格】缺写死的决策（分层、具体 K、edge 的 ≤K 复用、"
-                "第 8 节 4 行模板）。请按系统提示重写，不要用空话填行数。"
+        elif plan_text.strip() and not _plan_looks_complete(plan_text):
+            # 可用但不完美：不再重写，交给 Coder + 系统 PERF 兜底
+            job_store.add_progress(
+                job,
+                "【Plan】首次计划可用但不完美（缺部分分层措辞），跳过补写以省 token",
             )
-            try:
-                plan_text = chat_text(system_prompt, retry2, temperature=0.2)
-            except Exception as e:
-                job_store.add_progress(job, f"【Plan】第二次补写失败: {type(e).__name__}: {e}")
 
-        # 某一节超过行数上限时，只压那一节，不用总字数删决策
-        over_sections = _plan_sections_over_cap(plan_text)
-        if over_sections:
+        # 超行：可执行则跳过 LLM 压缩重写（Coder 侧会再摘节）
+        over_sections = _plan_sections_over_cap(plan_text) if plan_text.strip() else []
+        if over_sections and _plan_is_usable(plan_text):
             from agent.prompts.stages import GEN_PLAN_SECTION_LINE_CAPS
 
             detail = "、".join(
                 f"第 {n} 节>{GEN_PLAN_SECTION_LINE_CAPS[n]} 行" for n in over_sections
             )
-            job_store.add_progress(job, f"【Plan】计划超行（{detail}），压缩一次")
+            job_store.add_progress(
+                job,
+                f"【Plan】计划超行（{detail}），但已可执行，跳过压缩重写",
+            )
+        elif over_sections:
+            from agent.prompts.stages import GEN_PLAN_SECTION_LINE_CAPS
+
+            detail = "、".join(
+                f"第 {n} 节>{GEN_PLAN_SECTION_LINE_CAPS[n]} 行" for n in over_sections
+            )
+            job_store.add_progress(job, f"【Plan】计划超行且不可用（{detail}），压缩一次")
             compress_prompt = (
                 f"【计划超行】{detail}。\n"
                 "只把超行的节压到系统提示的行数上限内，保留写死的数字、分支名、API 和 K。"
-                "不要用总字数删掉必写决策。只输出 Markdown 计划。\n\n"
+                "只输出 Markdown 计划。\n\n"
                 f"【原计划】\n{plan_text}"
             )
             try:
                 compressed = chat_text(system_prompt, compress_prompt, temperature=0.2)
-                if _plan_looks_complete(compressed) and len(compressed) < len(plan_text):
+                if _plan_is_usable(compressed):
                     plan_text = compressed
             except Exception as e:
                 job_store.add_progress(job, f"【Plan】压缩失败（沿用原计划）: {type(e).__name__}: {e}")
 
         if plan_text.strip():
-            plan_path.write_text(plan_text, encoding="utf-8")
+            plan_body = plan_text.strip()
+            plan_path.write_text(plan_body, encoding="utf-8")
+            # 先移除旧指纹；新指纹写失败时不能让旧值冒充新计划的输入。
+            try:
+                plan_fp_path.unlink(missing_ok=True)
+                if new_fp:
+                    plan_fp_path.write_text(new_fp, encoding="utf-8")
+            except OSError:
+                pass
             if _plan_looks_complete(plan_text):
                 plan_summary = f"已生成 gen_plan.md ({len(plan_text)} 字符)"
+            elif _plan_is_usable(plan_text):
+                plan_summary = (
+                    f"已生成 gen_plan.md ({len(plan_text)} 字符，可用；"
+                    "细节不足处由 Coder 按系统 PERF/样板补齐)"
+                )
             else:
                 plan_summary = (
-                    f"已生成 gen_plan.md ({len(plan_text)} 字符，仍缺分层/K 约束，"
+                    f"已生成 gen_plan.md ({len(plan_text)} 字符，质量偏弱，"
                     "Coder 须按系统 PERF：大档 K≤500、小中档多样)"
                 )
             job_store.add_progress(job, plan_summary)
@@ -1116,14 +1251,8 @@ def run_gen_agent(
             plan_summary = "Planner 未生成 gen_plan.md，Coder 将回退使用完整 task"
             job_store.add_progress(job, plan_summary)
 
-    # ---- Execute 阶段：Coder 一次编码 + Gen Fixer 最多 4 轮 + 可选 Coder 重写 1 次 ----
+    # ---- Execute：一次编码，Fixer/Rewrite 共用最多 4 轮修复与 60 次模型调用 ----
     job_store.add_progress(job, "【Execute】Coder 第 1/1 轮：按 gen_plan 实现 gen/validator")
-    plan_body = ""
-    if plan_path.is_file():
-        try:
-            plan_body = plan_path.read_text(encoding="utf-8")
-        except OSError:
-            plan_body = ""
     coder_task = _build_coder_task(
         stmt_plain, range_plain, output_plain, std_for_prompt, range_json or {}, typ,
         resume_failure_block,
@@ -1132,15 +1261,18 @@ def run_gen_agent(
         special_samples_count=special_samples_count,
         plan_text=plan_body,
     )
-    if not plan_path.is_file():
-        # 无 plan 时回退：给完整上下文，避免 Coder 无规格可依
-        coder_task = f"{task}\n\n【额外要求：无 gen_plan 回退】\n{coder_task}"
+    if not plan_body:
+        # 无有效 plan 时回退；不能因旧文件删除失败而误用过期规格。
+        fallback_task = context.render_fallback_task() if context is not None else task
+        coder_task = f"{fallback_task}\n\n【额外要求：无 gen_plan 回退】\n{coder_task}"
         job_store.add_progress(job, "【Execute】无 gen_plan.md，Coder 使用完整 task 回退")
     else:
         job_store.add_progress(job, "【Execute】Coder 用户消息只含计划、题面、标程与失败日志")
 
-    coder_summary = agent_run(
+    budget = CodingBudget(max_calls=60)
+    coder_summary, verification = _run_coding_stage(
         coder_task,
+        budget=budget,
         max_steps=12,
         verbose=False,
         on_event=on_event,
@@ -1152,294 +1284,60 @@ def run_gen_agent(
     )
     job_store.add_progress(job, f"Coder 结束: {coder_summary}")
 
-    max_fixer_attempts = 4
-    fixer_summary = ""
-
-    def _fixer_system(fail_text: str) -> str:
-        missing = missing_gen_validator_exes(job_dir)
-        gate = fail_text or ""
-        if missing:
-            gate = "缺失可执行文件：" + ", ".join(missing) + "\n未编译\n" + gate
-        return prompts.build_gen_fixer_prompt(typ, gate)
-
-    def _run_coder_rewrite(fail_text: str, label: str) -> str:
-        """跑一轮 Coder Rewrite，返回 agent summary。"""
-        job_store.add_progress(job, f"【{label}】启动 Coder Rewrite（按失败摘要重写 gen/validator）")
-        retry_task = build_coder_rewrite_task(
-            stmt_plain, range_plain, range_json or {},
-            fail_text,
-            f"Coder 摘要: {coder_summary}\nFixer 摘要: {fixer_summary}",
-            std_for_prompt=std_for_prompt,
-            plan_text=plan_body,
-        )
-        retry_summary = agent_run(
-            retry_task,
-            max_steps=12,
-            verbose=False,
-            on_event=on_event,
-            system_prompt=prompts.build_coder_rewrite_prompt(typ, fail_text),
-            tool_schemas=CODER_TOOL_SCHEMAS,
-            write_check_discipline=True,
-            self_check_fast=True,
-            self_check_args=_GEN_SELF_CHECK_ARGS,
-        )
-        job_store.add_progress(job, f"{label} 结束: {retry_summary}")
-        return retry_summary
-
-    def _full_gate(self_check_result: str, prefix: str) -> tuple[bool, str]:
-        """Gen Agent 唯一大数据/抗压门禁：完整自检。
-
-        通过返回 (True, 摘要)；失败则修复后再完整自检。
-        TIMEOUT/MEMORY 类：Rewrite 后必须以 full 通过为准（不以 tiny/fast 收工）。
-        """
-        # 第 1 次完整自检
-        job_store.add_progress(
-            job, f"{prefix} 强制跑 run_self_check(fast_mode=False) 做交付前完整自检"
-        )
-        self_check_result = tools.run_self_check(fast_mode=False, **_GEN_SELF_CHECK_ARGS)
-        _log_self_check(job, self_check_result)
-
-        if isinstance(self_check_result, str) and self_check_result.startswith("OK"):
-            save_good_snapshot(job_dir, include_in_out=False)
-            msg = f"{prefix} 完整自检通过"
-            job_store.add_progress(job, msg)
-            job_store.add_progress(job, f"Agent 结束: {msg}")
-            return True, msg
-
-        fail_preview = tools.format_self_check_for_progress(self_check_result)
-        job_store.add_progress(
-            job,
-            f"{prefix} 完整自检失败（大数据/抗压未通过），进入修复轮:\n{fail_preview}",
-        )
-
-        is_structural = _classify_self_check_error(self_check_result) == "structural"
-        is_timeoutish = _is_timeout_or_memory_fail(self_check_result)
-
-        if is_structural or is_timeoutish:
-            # 性能/骨架/超时：Rewrite；TIMEOUT 必须以 full 验收
-            job_store.add_progress(
-                job,
-                "【完整自检失败】结构性/性能问题"
-                + ("（含 TIMEOUT/MEMORY）" if is_timeoutish else "")
-                + "，启动 Coder Rewrite",
-            )
-            _run_coder_rewrite(self_check_result, "Coder Rewrite")
-
-            if is_timeoutish:
-                job_store.add_progress(
-                    job,
-                    "【TIMEOUT/MEMORY】Rewrite 后跳过 tiny 收工，直接强制完整自检",
-                )
-            else:
-                tiny_result = tools.run_self_check(tiny_mode=True, **_GEN_SELF_CHECK_ARGS)
-                _log_self_check(job, tiny_result, "tiny 自检结果")
-                if not isinstance(tiny_result, str) or not tiny_result.startswith("OK"):
-                    restore_good_snapshot(job_dir, suffix=".fixer_bak")
-                    msg = f"{prefix} 完整自检失败后 Rewrite + tiny 仍失败"
-                    job_store.add_progress(job, msg)
-                    return False, msg
-        else:
-            # 局部问题：Gen Fixer tiny 最多 2 轮
-            job_store.add_progress(job, "【完整自检失败】局部问题，启动 Gen Fixer (tiny 模式)")
-            retry_ok = False
-            for attempt in range(1, 3):
-                retry_task = build_gen_fixer_task(
-                    stmt_plain, range_plain, range_json or {},
-                    self_check_result, attempt, 2,
-                    job_dir=job_dir,
-                    std_for_prompt=std_for_prompt,
-                    plan_text=plan_body,
-                )
-                retry_summary = agent_run(
-                    retry_task,
-                    max_steps=12,
-                    verbose=False,
-                    on_event=on_event,
-                    system_prompt=_fixer_system(self_check_result),
-                    tool_schemas=GEN_FIXER_TOOL_SCHEMAS,
-                    write_check_discipline=True,
-                    self_check_fast=True,
-                    self_check_args=_GEN_SELF_CHECK_ARGS,
-                )
-                job_store.add_progress(
-                    job, f"Fixer tiny 第 {attempt}/2 轮结束: {retry_summary}"
-                )
-                tiny_result = tools.run_self_check(tiny_mode=True, **_GEN_SELF_CHECK_ARGS)
-                _log_self_check(job, tiny_result, "tiny 自检结果")
-                if isinstance(tiny_result, str) and tiny_result.startswith("OK"):
-                    retry_ok = True
-                    break
-            if not retry_ok:
-                restore_good_snapshot(job_dir, suffix=".fixer_bak")
-                msg = f"{prefix} 完整自检失败后 Fixer tiny 用尽仍失败"
-                job_store.add_progress(job, msg)
-                return False, msg
-
-        # 第 2 次完整自检（TIMEOUT Rewrite 后的必过门禁）
-        job_store.add_progress(
-            job, f"{prefix} 修复后再次跑 run_self_check(fast_mode=False) 完整自检"
-        )
-        self_check_result = tools.run_self_check(fast_mode=False, **_GEN_SELF_CHECK_ARGS)
-        _log_self_check(job, self_check_result)
-
-        if isinstance(self_check_result, str) and self_check_result.startswith("OK"):
-            save_good_snapshot(job_dir, include_in_out=False)
-            msg = f"{prefix} 完整自检（第 2 次）通过"
-            job_store.add_progress(job, msg)
-            job_store.add_progress(job, f"Agent 结束: {msg}")
-            return True, msg
-
-        # TIMEOUT/MEMORY 仍失败：再给一次 Rewrite，且仍必须以 full 通过
-        if is_timeoutish or _is_timeout_or_memory_fail(self_check_result):
-            job_store.add_progress(
-                job,
-                "【TIMEOUT/MEMORY】完整自检第 2 次仍失败，再启动一轮 Coder Rewrite，"
-                "必须以 full 通过为准（见 self_check_last_fail.txt）",
-            )
-            _run_coder_rewrite(self_check_result, "Coder Rewrite #2 (TIMEOUT)")
-            job_store.add_progress(
-                job, f"{prefix} TIMEOUT Rewrite #2 后强制完整自检"
-            )
-            self_check_result = tools.run_self_check(
-                fast_mode=False, **_GEN_SELF_CHECK_ARGS
-            )
-            _log_self_check(job, self_check_result)
-            if isinstance(self_check_result, str) and self_check_result.startswith("OK"):
-                save_good_snapshot(job_dir, include_in_out=False)
-                msg = f"{prefix} TIMEOUT Rewrite 后完整自检通过"
-                job_store.add_progress(job, msg)
-                job_store.add_progress(job, f"Agent 结束: {msg}")
-                return True, msg
-
-        restore_good_snapshot(job_dir, suffix=".fixer_bak")
-        # 避免半截 out/ 被阶段 4 误判为「测例已齐全」
-        try:
-            rj = range_json or {}
-            tools._clear_out_pairs(job_dir / "out", int(rj.get("count") or DEFAULT_REGULAR_COUNT))
-        except Exception:
-            pass
-        msg = (
-            f"{prefix} 完整自检最终仍失败:\n"
-            f"{tools.format_self_check_for_progress(self_check_result)}"
-        )
-        job_store.add_progress(job, msg)
-        return False, msg
-
-    # Coder 第一版：快速自检，只验证结构/中小数据
-    job_store.add_progress(job, "【Execute】Coder 后跑 run_self_check(fast_mode=True) 做结构验证")
-    self_check_result = tools.run_self_check(fast_mode=True, **_GEN_SELF_CHECK_ARGS)
-    _log_self_check(job, self_check_result)
-
-    if isinstance(self_check_result, str) and self_check_result.startswith("OK"):
-        ok, full_msg = _full_gate(self_check_result, "Coder")
-        return full_msg, typ
-
-    # Coder 快速自检失败：保存当前产物为 .fixer_bak 基线，不破坏已有的 .good 快照
+    # 失败统一进入同一个调度器：fast/full 不再各自创建独立修复预算。
     save_good_snapshot(job_dir, include_in_out=False, suffix=".fixer_bak")
-    job_store.add_progress(job, "Coder 快速自检失败，已保存 .fixer_bak 基线")
+    last_summary = coder_summary
 
-    # Gen Fixer 循环：全部用快速自检，避免大数据压测反复跑
-    for attempt in range(1, max_fixer_attempts + 1):
-        # 判断是否需要进入骨架重写
-        if _needs_coder_rewrite(self_check_result, attempt - 1, max_fixer_attempts):
-            job_store.add_progress(
-                job,
-                f"【Fixer】第 {attempt} 轮触发结构性重写：错误类型为 {_classify_self_check_error(self_check_result)}，"
-                "或 Fixer 次数已用尽，启动 Coder Rewrite"
+    def repair(action: str, failure: FailureReport, attempt: int):
+        nonlocal last_summary
+        failure_text = failure.prompt_block() + failure.text
+        if action == "rewrite":
+            repair_task = build_coder_rewrite_task(
+                stmt_plain, range_plain, range_json or {}, failure_text,
+                f"Coder 摘要: {coder_summary}\n上轮摘要: {last_summary}",
+                std_for_prompt=std_for_prompt, plan_text=plan_body,
             )
-            break
-
-        missing_exes = missing_gen_validator_exes(job_dir)
-        if missing_exes or "未编译" in (self_check_result or ""):
-            job_store.add_progress(
-                job,
-                f"【Fixer】第 {attempt}/{max_fixer_attempts} 轮："
-                f"缺少 {', '.join(missing_exes) or '已编译产物'}，"
-                "指令改为先完整 write_gen + write_validate",
-            )
+            system = prompts.build_coder_rewrite_prompt(typ, failure_text, failure_category=failure.category)
+            schemas = CODER_TOOL_SCHEMAS
         else:
-            job_store.add_progress(
-                job, f"【Fixer】第 {attempt}/{max_fixer_attempts} 轮：根据自检失败日志修复"
+            repair_task = build_gen_fixer_task(
+                stmt_plain, range_plain, range_json or {}, failure_text, attempt, 4,
+                job_dir=job_dir, std_for_prompt=std_for_prompt, plan_text=plan_body,
             )
-        fixer_task = build_gen_fixer_task(
-            stmt_plain, range_plain, range_json or {},
-            self_check_result, attempt, max_fixer_attempts,
-            job_dir=job_dir,
-            std_for_prompt=std_for_prompt,
-            plan_text=plan_body,
-        )
-        fixer_summary = agent_run(
-            fixer_task,
-            max_steps=12,
-            verbose=False,
-            on_event=on_event,
-            system_prompt=_fixer_system(self_check_result),
-            tool_schemas=GEN_FIXER_TOOL_SCHEMAS,
-            write_check_discipline=True,
-            self_check_fast=True,
+            missing = missing_gen_validator_exes(job_dir)
+            if missing:
+                failure_text = "缺失可执行文件：" + ", ".join(missing) + "\n未编译\n" + failure_text
+            system = prompts.build_gen_fixer_prompt(typ, failure_text, failure_category=failure.category)
+            schemas = GEN_FIXER_TOOL_SCHEMAS
+        last_summary, record = _run_coding_stage(
+            repair_task, max_steps=12, verbose=False, on_event=on_event,
+            system_prompt=system, tool_schemas=schemas,
+            write_check_discipline=True, self_check_fast=True,
             self_check_args=_GEN_SELF_CHECK_ARGS,
         )
-        job_store.add_progress(job, f"Fixer 第 {attempt} 轮结束: {fixer_summary}")
+        job_store.add_progress(job, f"修复第 {attempt} 轮结束: {last_summary}")
+        return record
 
-        job_store.add_progress(job, "【Fixer】强制跑 run_self_check(fast_mode=True) 验证修复产物")
-        self_check_result = tools.run_self_check(fast_mode=True, **_GEN_SELF_CHECK_ARGS)
-        _log_self_check(job, self_check_result)
-
-        if isinstance(self_check_result, str) and self_check_result.startswith("OK"):
-            ok, full_msg = _full_gate(self_check_result, f"Fixer 第 {attempt} 轮")
-            return full_msg, typ
-
-        if attempt >= max_fixer_attempts:
-            job_store.add_progress(
-                job,
-                "Fixer 用尽 "
-                f"{max_fixer_attempts} 轮，快速自检仍失败:\n"
-                f"{tools.format_self_check_for_progress(self_check_result)}",
-            )
-            break
-
-        job_store.add_progress(job, f"【Fixer】第 {attempt} 轮自检失败，进入下一轮修复")
-
-    # 若 Fixer 次数用尽或结构性错误，进入一次 Coder Rewrite（必须以 full 收工）
-    if _needs_coder_rewrite(self_check_result, max_fixer_attempts, max_fixer_attempts):
-        _run_coder_rewrite(self_check_result, "Coder Rewrite")
-
-        # TIMEOUT 类：不要只靠 fast 收工；其余也优先进 full_gate
-        job_store.add_progress(
-            job, "【Coder Rewrite】强制跑 run_self_check(fast_mode=True) 做冒烟"
-        )
-        self_check_result = tools.run_self_check(fast_mode=True, **_GEN_SELF_CHECK_ARGS)
-        _log_self_check(job, self_check_result)
-
-        if isinstance(self_check_result, str) and self_check_result.startswith("OK"):
-            ok, full_msg = _full_gate(self_check_result, "Coder Rewrite")
-            return full_msg, typ
-
-        # fast 仍失败但若是 TIMEOUT 残留线索：仍尝试 full_gate 无意义；回退
-        # 若 fast 失败但是 TIMEOUT 场景下 rewrite 可能修了大档——仍强制再跑一次 full
-        if _is_timeout_or_memory_fail(self_check_result):
-            job_store.add_progress(
-                job,
-                "【TIMEOUT/MEMORY】Rewrite 后 fast 仍失败，仍强制完整自检验收",
-            )
-            ok, full_msg = _full_gate(self_check_result, "Coder Rewrite")
-            return full_msg, typ
-
-        restore_good_snapshot(job_dir, suffix=".fixer_bak")
-        final_summary = (
-            "Coder Rewrite 后快速自检仍失败:\n"
-            f"{tools.format_self_check_for_progress(self_check_result)}"
-        )
-        job_store.add_progress(job, final_summary)
-        job_store.add_progress(job, f"Agent 结束: {final_summary}")
-        return final_summary, typ
-
-    # 未触发重写（理论上不会到这里，但兜底）
-    restore_good_snapshot(job_dir, suffix=".fixer_bak")
-    final_summary = (
-        f"Coder + Fixer 用尽 {max_fixer_attempts} 轮，快速自检仍失败:\n"
-        f"{tools.format_self_check_for_progress(self_check_result)}"
+    result = execute_repairs(
+        initial_verification=verification,
+        repair=repair,
+        fast_check=_verify_coding_stage,
+        full_check=lambda: tools.run_self_check(fast_mode=False, **_GEN_SELF_CHECK_ARGS),
+        on_check=lambda text: _log_self_check(job, text),
+        on_progress=lambda text: job_store.add_progress(job, f"【Execute】{text}"),
+        budget=budget,
     )
-    job_store.add_progress(job, final_summary)
-    job_store.add_progress(job, f"Agent 结束: {final_summary}")
-    return final_summary, typ
+    if result.status == "passed":
+        save_good_snapshot(job_dir, include_in_out=False)
+        job_store.add_progress(job, f"Agent 结束: {result.summary}；修复 {result.repairs} 轮，模型调用 {result.model_calls}/60")
+        return result.summary, typ
+
+    # 未验证不能继续批量阶段；保留失败上下文，避免把摘要字符串当作成功。
+    restore_good_snapshot(job_dir, suffix=".fixer_bak")
+    _clear_out_pairs(job_dir / "out", int((range_json or {}).get("count") or DEFAULT_REGULAR_COUNT))
+    summary = (
+        f"{result.summary}（修复 {result.repairs} 轮，模型调用 {result.model_calls}/60）:\n"
+        f"{tools.format_self_check_for_progress(result.last_check)}"
+    )
+    job_store.add_progress(job, summary)
+    raise RuntimeError(summary)

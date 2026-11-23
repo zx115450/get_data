@@ -58,29 +58,44 @@ WORKFLOW = """工作流程：
 7. run_self_check 返回 OK 后 finish；未通过不得当作交付完成。
 """
 
-# write_* 工具参数 content 书写硬约束（Coder / Fixer / Rewrite 共用，置顶强调）
+# 所有源码产物共用的交付契约；不包含普通 gen / Special / checker 的业务职责。
 WRITE_CONTENT_GATE = """【硬约束 · write_* 的 content 书写 —— 最高优先级】
-调用 write_gen / write_validate / write_special_gen / write_checker 时，arguments 必须形如：
-  {"content": "#include ... 从首行到 main 结尾 } 的完整可编译源码"}
-禁止：
-  1) 空调用、省略 content、只传函数名或 path；
-  2) 半截文件、省略中间函数、「其余不变」「见上文」「已写入」等摘要；
-  3) 提交 `__OMITTED_SOURCE__` / 历史对话摘要冒充源码；
-  4) 为炫技写超长代码导致工具 JSON 被截断（常见症状：chars 很小 + recovered、missing_content、编译到一半报错）。
-必须：
-  A) 一次写全：content 内含全部 #include、辅助函数、main，以最后一个 } 结束；
-  B) 【功能不可省略、源码必须完整】plan/range 中的每个 edge_case 分支、random 分层、
-     全部 constraints 的 opt、validator 清单项都必须落地；鼓励短小清晰实现
-     （通常 gen+validator 各数百～三千字足够），禁止用「简化」当借口少写分支或半截文件；
-  C) 若返回「缺少必填参数 content」「参数疑似截断」「JSON 解析失败」：下一轮立刻重新 write_*，
-     先 read_file 读磁盘上的旧版（若有）再整份写出；禁止再次空调用；
-  D) 并行写时可同轮 write_gen + write_validate，但每个调用各自带完整 content，互不省略。
+调用源码写入工具时，content 必须包含从 #include 到 main 结尾 } 的完整可编译源码。
+禁止空调用、省略 content、半截文件、「其余不变」「见上文」「已写入」或 __OMITTED_SOURCE__ 摘要。
+鼓励短小实现，但不得为了缩短源码遗漏当前产物规格中的功能。
+参数疑似截断 / 截断 JSON 恢复 / JSON 解析失败时：下一轮只重试失败的同一写入工具，
+不要并行提交其它大 content；已成功的其它文件不要重写。允许读取磁盘旧版后整份修正。
+本块只约束源码交付；允许修改的文件、CLI、分支覆盖和验收范围由当前阶段契约决定。
+"""
 
-【硬约束 · 按 gen_plan 把策略落实进实现】
-写 gen/validator 时以 gen_plan.md 为规格，并用 range.json 的 constraints / edge_cases 对齐。
-  - 每个 edge_cases 名都必须有 --type 分支；random 分支必须用 index/count 分层；
-  - 多测 / 自环 / 有向 / 边权按 plan（plan 已据标程写死）；
-  - 禁止抛开 plan 自行发明另一套构造策略。
+SOURCE_PRIORITY = """【材料权威 · 按维度判定，不设 plan > 一切的总排序】
+- 输入协议：核对标程的读入顺序、字段与多测/EOF；gen stdout 是题目输入，不是标程答案。
+- 合法性：题面原文与用户明确约束为依据；range.json 是其规范化表示，不得擅自放宽或收窄。
+- 构造策略：执行已确认计划；输入协议/合法性冲突时明确报告冲突，不默默换策略。
+- API：真实 testlib / generator.h 接口优先于计划中的伪调用，允许等价机械修正。
+- 摘要与参考示例不得覆盖原始材料；发现影响语义的冲突时报告具体字段及来源。
+"""
+
+REGULAR_IMPLEMENTATION_CONTRACT = """【普通 gen/validator 产物契约】
+只实现 gen.cpp / validator.cpp，以 gen_plan.md 的构造策略及 range.json 对齐：
+每个 edge_cases 名都必须有 --type 分支；random 用 index/count 分层；全部 constraints 的 opt 与
+validator 清单项必须落地。禁止以简化为由遗漏分支，禁止自行改写 range 或特殊方案。
+"""
+
+SPECIAL_IMPLEMENTATION_CONTRACT = """【Special 专用 CLI / 实现契约】
+只实现当前 special:<scheme_id> 的 gen_special.cpp 与 check_special.cpp，保留已有方案分支。
+不得修改普通 gen.cpp、validator.cpp、range.json；不承担普通 random / edge 覆盖与普通计划实现。
+gen_special.cpp：#include <bits/stdc++.h>，选 testlib.h+std 或 generator.h+generator::all；
+main 首先 registerGen(argc,argv,1)，分支前消费 seed、string type、index、count；
+消费 range 所有标量约束 opt<T>，提供 range 对应默认值，不能假设每次调用都会传这些约束。
+count 是套件数量不是输入组数；type 是 special:<scheme_id>，不允许 opt<int>("type")。
+stdout 只输出合法题目输入，不输出答案；构造必须满足当前 scheme 的 must_hold。
+check_special.cpp：从 stdin 读取输入，性质成立 exit 0，否则 exit 1 并向 stderr 报原因；
+不依赖生成器 CLI 或 scheme id（执行性质检查时不传这些参数），不执行外部进程。
+采样必须可复现；rnd.next(lo,hi) 前确认 lo<=hi，候选集合非空；拒绝采样有次数上限。
+唯一数不得超过域大小，禁止无上限重采；禁止 std::shuffle(...,rnd) / rnd.shuffle(...)。
+超 64 位整数按十进制字符串构造/检查；double decimals=k 用整数缩放采样并按 k 位打印，
+保持题目范围、符号与前导零规则，不以 int/long long 溢出或纯整数冒充指定小数。
 """
 
 CLI_CONTRACT = """【硬性 CLI 契约，必须遵守】
@@ -286,8 +301,9 @@ write_gen 会静态拒写三参数数值 rnd.next。
 
 BASE_GEN_RULES_CORE = """gen.cpp 必须满足（testlib / ACM-generator 写法）：
   - include / namespace 必须成对（禁止混用）：
-      只用 testlib：#include "testlib.h" + using namespace std;
-      或只用 generator：#include "generator.h" + using namespace generator::all;
+      先写万能头：#include <bits/stdc++.h>（必写，避免 unordered_set/vector 等缺头）；
+      再用 testlib：#include "testlib.h" + using namespace std;
+      或用 generator：#include "generator.h" + using namespace generator::all;
     generator.h 已含 testlib，选它时不要再 include testlib.h；
     main 里第一行 registerGen(argc, argv, 1)
   - 框架每次都传 --seed/--type/--index/--count。必须在按 type 分支之前全部 opt 消费：
@@ -317,7 +333,7 @@ BASE_GEN_RULES_CORE = """gen.cpp 必须满足（testlib / ACM-generator 写法�
     禁止 uni > 域大小时仍 while 采满（域穷尽 → 死循环 → gen TIMEOUT）。
     跨轴全组合下小值域档装不下中/大档种类目标时：降低 uni，勿并档改宽值域。
   - 只向 stdout 打印测例（printf/cout），调试信息走 stderr（fprintf(stderr,...)）
-  - 禁止 std::shuffle(..., rnd)；打乱用 for+swap+rnd.next(0,i)
+  - 禁止 std::shuffle(..., rnd) 和 rnd.shuffle(...)（random_t 无此成员）；打乱用 for+swap+rnd.next(0,i)
   - 未声明的标识符不要用（不要写 clock()/clamp 等除非自己实现或正确头文件）
   - 【写 gen 时必须携带完整上下文】见 WRITE_CONTENT_GATE：每个分支对照题面、标程、range；每个 edge_case 必须有 --type 分支。
   - 【空输入合法】若题面/约束允许空输入（如 m=0、EOF 空文件），对应 edge（如 edge_m0）可输出空 stdout；不要为了过框架检查硬塞一行假数据。
@@ -371,7 +387,8 @@ BASE_VAL_RULES = """validator.cpp 写法（testlib）：
     禁止把空格/换行/行末空白/多余空行当作失败条件（与 SPJ「不验输出格式」同理）。
   - 【禁用格式校验函数 · 硬】readSpace / readEoln / 裸 readEof / 严格空白模式
     一律禁止出现——validator 没有「格式」职责，写这些只会误报合法输入。
-  - #include "testlib.h"，main 里 registerValidation(argc, argv) 后立刻：
+  - 文件头：#include <bits/stdc++.h> + #include "testlib.h" + using namespace std;
+    main 里 registerValidation(argc, argv) 后立刻：
       inf.strict = false;  // 关闭严格空白；连续 read* 即可，空白自动跳过
   - 用 inf.readInt(l, r) / readLong / readInts / readToken 按标程字段顺序连续读入；
     同行多整数直接连续 readInt 或 readInts(k, lo, hi)，禁止插 readSpace / readEoln。

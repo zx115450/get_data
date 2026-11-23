@@ -15,13 +15,17 @@ class TestPromptAssembly:
 
     def test_coder_include_namespace_pair(self):
         p = prompts.build_coder_prompt("array")
-        assert '#include "testlib.h" + using namespace std' in p
-        assert '#include "generator.h" + using namespace generator::all' in p
+        assert "#include <bits/stdc++.h>" in p
+        assert '#include "testlib.h"' in p
+        assert "using namespace std" in p
+        assert '#include "generator.h"' in p
+        assert "generator::all" in p
         assert "必须成对" in p
         assert "禁止混" in p
         r = prompts.build_coder_rewrite_prompt("array")
         assert "必须成对" in r
         assert "generator::all" in r
+        assert "#include <bits/stdc++.h>" in r or "bits/stdc++.h" in r
 
     def test_coder_prompt_includes_type(self):
         p = prompts.build_coder_prompt("tree")
@@ -65,8 +69,9 @@ class TestPromptAssembly:
     def test_coder_dual_artifact_discipline(self):
         p = prompts.build_coder_prompt("array")
         assert "双产物" in p
-        assert "缺少 validator" in p or "write_validate" in p
-        assert "禁止为「再优化」重写" in p or "已编译成功的 gen" in p
+        assert "write_validate" in p
+        assert "只 write_gen" in p or "首轮只 write_gen" in p
+        assert "截断" in p or "防截断" in p
 
     def test_decimals_gate_allows_two_arg_scaling(self):
         from agent.prompts.core import BASE_GEN_RULES_CORE
@@ -234,6 +239,41 @@ class TestPromptAssembly:
         long_4 = "## 4. 规模分层\n" + "\n".join(f"行{i}" for i in range(20))
         assert 4 in sections_over_line_cap(long_4, GEN_PLAN_SECTION_LINE_CAPS)
 
+    def test_plan_fingerprint_ignores_count(self):
+        from runners.agent import _plan_range_fingerprint
+
+        a = {
+            "problem_type": "array",
+            "count": 18,
+            "constraints": {"n": {"type": "int", "min": 1, "max": 100}},
+            "edge_cases": ["edge_n1", "edge_nmax"],
+            "special_constraints": [],
+        }
+        b = dict(a)
+        b["count"] = 30
+        assert _plan_range_fingerprint(a) == _plan_range_fingerprint(b)
+        c = dict(a)
+        c["edge_cases"] = ["edge_n1", "edge_nmax", "descending"]
+        assert _plan_range_fingerprint(a) != _plan_range_fingerprint(c)
+
+    def test_plan_is_usable_softer_than_complete(self):
+        from runners.agent import _plan_is_usable, _plan_looks_complete
+
+        # 有 8 节 + include/validator/复杂度，但没有「小档/中档」措辞
+        plan = "\n".join([
+            "1. 输入格式：先 n 再数组",
+            "2. 范围：opt n",
+            "3. 多测：无多测",
+            "4. 规模分层：用 index 解轴",
+            "5. edge_cases：edge_n1 / edge_nmax",
+            "6. validator：readInt + skipBlanks + readEof",
+            "7. 复杂度 O(n)，K=500",
+            "8. 实现思路：include testlib.h；registerGen；write_gen",
+        ])
+        assert _plan_is_usable(plan)
+        # 过严的 complete 可能仍失败——这正是我们要避免连补两轮的原因
+        assert isinstance(_plan_looks_complete(plan), bool)
+
     def test_review_fixer_may_edit_validator(self):
         p = prompts.build_fixer_prompt()
         assert "write_validate" in p
@@ -279,6 +319,44 @@ class TestCoderTaskSkeleton:
         system = prompts.build_coder_prompt("tree")
         assert "unweight::Tree" in system
         assert "int main(int argc, char* argv[])" in system
+
+    def test_coder_task_compacts_and_orders_writes_for_many_edges(self):
+        from runners.agent import _build_coder_task, _coder_plan_excerpt
+
+        edges = ["edge_n1", "edge_nmax", "edge_k_min", "edge_m_max", "edge_Tmax"]
+        task = _build_coder_task(
+            stmt_plain="题面" * 20,
+            range_plain="范围" * 40,
+            output_plain="输出一行",
+            std_for_prompt="int main(){return 0;}",
+            range_json={
+                "count": 30,
+                "constraints": {"T": {"type": "int", "min": 1, "max": 100}, "n": {"type": "int", "min": 1, "max": 1000}},
+                "edge_cases": edges,
+            },
+            eff_type=["array", "multi_test"],
+            resume_failure_block="",
+            plan_text="## 1. 输入\na\n## 2. 范围\nb\n## 5. edge\nc\n## 6. val\nd\n## 7. 复杂度\ne\n",
+        )
+        assert "先只 write_gen" in task or "只 write_gen" in task
+        assert "edge_k_min" in task
+        # compact JSON：无缩进空格块
+        assert '"edge_cases":[' in task or '"edge_cases": [' not in task
+        plan = "## 1. 输入格式\n" + ("x\n" * 140) + "## 5. edge\ny\n"
+        # 非标准骨架不冒险头尾裁剪，避免删掉中部规格。
+        assert _coder_plan_excerpt(plan, max_chars=200) == plan.strip()
+
+    def test_coder_excerpt_preserves_all_implementation_sections(self):
+        from runners.agent import _coder_plan_excerpt
+
+        sections = []
+        for n in range(1, 9):
+            sections.append(f"## {n}. 规格\n首行{n}\n" + (f"决策{n}\n" * 100) + f"末尾{n}")
+        excerpt = _coder_plan_excerpt("\n\n".join(sections), max_chars=200)
+        for n in (1, 3, 4, 5, 6, 7):
+            assert sections[n - 1] in excerpt
+        assert "末尾2" not in excerpt
+        assert "末尾8" not in excerpt
 
 
 class TestGenFixerMissingExe:

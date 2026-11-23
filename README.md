@@ -33,7 +33,7 @@
 ### 方式 A：一键脚本（推荐）
 
 1. 把本项目解压到任意目录
-2. **Windows**：双击 `setup.bat`，或在项目目录执行：
+2. **Windows**：在项目目录打开终端执行：
 
 ```powershell
 cd F:\py_project\get_data
@@ -43,8 +43,23 @@ python setup.py
 也可：`python scripts/bootstrap_env.py`（与 `setup.py` 相同逻辑）。
 
 按提示选择大模型供应商、填写 API Key；是否启用 Embedding（不用可跳过）。  
-脚本会自动生成 `.env`、创建 `.venv`，并经清华镜像安装依赖（含
-`pip install -e ".[dev]" --no-build-isolation`）。
+脚本会生成 `.env`（已有文件可保留）、创建或复用 `.venv`，从 `pyproject.toml` 一次性安装项目与依赖，最后执行 `pip check`。默认使用清华镜像，失败后回退官方 PyPI；保留 pip 下载缓存，已满足的依赖不重复升级。
+
+只想下载/安装依赖，不填写 API Key、不修改 `.env`：
+
+```powershell
+python setup.py --deps-only
+# 只装运行依赖，不装 pytest
+python setup.py --deps-only --runtime-only
+# 使用官方源（也支持 PIP_INDEX_URL 环境变量；自定义源不会自动回退）
+python setup.py --deps-only --index-url https://pypi.org/simple
+# 网络较慢时调整超时；--no-fallback 可禁止镜像切源
+python setup.py --deps-only --timeout 60 --retries 3 --no-fallback
+# 需要时才主动升级已安装依赖
+python setup.py --deps-only --upgrade
+```
+
+可从其它目录通过脚本的绝对路径执行，安装目标始终是本项目的 `.venv`。不关闭 TLS 校验，也不修改全局 pip 配置。
 
 3. 用 **PyCharm** 打开项目文件夹 → 解释器选 `.venv` → 运行 `gui.py`（或 `python -m gui`）。
 

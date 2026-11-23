@@ -98,9 +98,10 @@ TOOL_SCHEMAS = [
         "write_gen",
         "把【完整】生成器 C++ 源码写到工作目录 gen.cpp 并 g++ 编译。"
         "【content 硬约束】arguments 必须含 content=从 #include 到 main 结尾 } 的完整源码；"
-        "禁止空调用、省略 content、半截文件、__OMITTED_SOURCE__；宜短而全，避免 JSON 截断（recovered/missing_content）。"
-        "include/namespace 必须成对：只用 testlib.h+using namespace std，"
-        "或只用 generator.h+using namespace generator::all（禁止混用）。"
+        "禁止空调用、省略 content、半截文件、__OMITTED_SOURCE__；宜短而全。"
+        "edge≥4/多测时请单独调用本工具（不要同轮 write_validate），防 JSON 截断。"
+        "文件头必须先 #include <bits/stdc++.h>，再成对："
+        "testlib.h+using namespace std，或 generator.h+using namespace generator::all（禁止混用）。"
         "树/图/几何题优先 #include \"generator.h\" + using namespace generator::all；"
         "树/图必须先 t.gen()，再 cout << t，或 for (auto &e : t.edges())；"
         "get_edges() / Tree::shuffle() / 访问 _edges 不存在，写错会编译失败。"
@@ -110,7 +111,8 @@ TOOL_SCHEMAS = [
         "constraints 每个 opt 一行标量：int/long long/double/string；"
         "opt<vector<…>>/opt<pair<…>> 无特化，必在链接期报 undefined reference（vector 容器自己构造）。"
         "random 分支用 --index/--count 分层取规模。"
-        "禁止 std::shuffle(...,rnd)；禁止枚举 O(n^2) 边池。"
+        "禁止 std::shuffle(...,rnd) 和 rnd.shuffle(...)（random_t 无此成员，打乱用 for+swap+rnd.next(0,i)）；"
+        "禁止枚举 O(n^2) 边池。"
         "实现须对照题面+标程+range（多测 T、edge_cases 分支、约束变量全部 opt）。",
         {
             "content": {
@@ -409,6 +411,17 @@ def dispatch(name: str, args: dict) -> str:
     clean, err = normalize_tool_args(name, args)
     if err:
         return err
+    # 截断恢复的 content 几乎一定缺尾部（edge 分支 / main 结尾），禁止落盘/编译，逼下一轮整份重写
+    if recovered and name in _WRITE_CONTENT_TOOLS:
+        clen = len(str(clean.get("content") or ""))
+        solo = f"下一轮只调用一次 {name}（不要同轮并行其它 write），"
+        return (
+            f"ERROR: {name} 的 content 来自截断 JSON 恢复（约 {clen} chars），未写入。"
+            f"{solo}"
+            "arguments 只含完整 content（从 #include 到 main 结尾 }）；"
+            "宜短而全：少注释、少空行，务必写全全部 edge_cases 分支后再结束。"
+            "禁止空调用 / 摘要 / __OMITTED_SOURCE__。"
+        )
     try:
         result = str(fn(**clean))
     except TypeError as e:
@@ -422,13 +435,4 @@ def dispatch(name: str, args: dict) -> str:
         return f"ERROR: bad args for {name}: {e}"
     except Exception as e:
         return f"ERROR: {name} raised {type(e).__name__}: {e}"
-    # 截断恢复出的正文常不完整：即使编译碰巧过，也强制提醒整份重写 content
-    if recovered and name in _WRITE_CONTENT_TOOLS:
-        clen = len(str(clean.get("content") or ""))
-        warn = (
-            f"\nWARN: {name} 的 content 来自截断 JSON 恢复（约 {clen} chars），"
-            "很可能不完整。请立即用【完整】content 重新调用同一 write_*（宜短而全），"
-            "禁止空调用；对照题面+标程+range 写全上下文。"
-        )
-        result = result + warn
     return result

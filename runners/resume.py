@@ -18,6 +18,41 @@ JOBS_DIR = job_store.JOBS_DIR
 
 # 同题复用上下文版本；未来若复用逻辑或特殊方案格式发生重大变化，可 bump 此版本使旧 failure_context 失效
 RESUME_VERSION = 1
+REQUEST_FINGERPRINT_FILE = "request_fingerprint.json"
+
+
+def generation_fingerprint(request: dict[str, Any]) -> str:
+    """最终产物缓存键：包含所有影响生成/评测的用户输入，不含复用意图。"""
+    defaults = {
+        "std_code": "", "lang": "python", "problem_statement": "",
+        "data_range_desc": "", "output_desc": "", "problem_type": "",
+        "range_json": None, "special_judge": False, "builtin_checker": "",
+        "gen_user_hint": "", "special_samples_desc": "",
+        "special_samples_count": 1, "auto_discover_special": False,
+    }
+    payload = {key: request.get(key, default) for key, default in defaults.items()}
+    payload["builtin_checker"] = (payload["builtin_checker"] or "").strip().lower()
+    return text_hash(json.dumps(
+        {"version": 1, "request": payload}, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"), allow_nan=False,
+    ))
+
+
+def save_request_fingerprint(job_dir: Path, fingerprint: str) -> None:
+    path = job_dir / REQUEST_FINGERPRINT_FILE
+    path.write_text(json.dumps({"v": 1, "fingerprint": fingerprint}), encoding="utf-8")
+
+
+def request_matches(job_dir: Path, fingerprint: str | None) -> bool:
+    """缺少新指纹的历史任务仍可手动下载，但不能自动当作新请求的结果。"""
+    if fingerprint is None:
+        return True  # 兼容仅浏览历史、不代表新请求的调用
+    try:
+        data = json.loads((job_dir / REQUEST_FINGERPRINT_FILE).read_text(encoding="utf-8"))
+        return data.get("v") == 1 and data.get("fingerprint") == fingerprint
+    except (OSError, ValueError, AttributeError):
+        return False
+
 
 # 复用级别：empty < range_only < gen_val < full（含测例快照）
 RESUME_LEVEL_EMPTY = "empty"
@@ -70,7 +105,10 @@ def load_parent_failure_context(parent_dir: Path) -> dict[str, Any] | None:
         return None
 
 
-def find_matching_parent_job(statement_hash: str, std_hash: str, lang: str, lookback: int = 3) -> tuple[Path, dict[str, Any]] | None:
+def find_matching_parent_job(
+    statement_hash: str, std_hash: str, lang: str, lookback: int = 3,
+    request_fingerprint: str | None = None,
+) -> tuple[Path, dict[str, Any]] | None:
     """扫描 jobs/ 下最近 lookback 个有 failure_context 的任务，找同题。"""
     if not JOBS_DIR.is_dir():
         return None
@@ -81,6 +119,8 @@ def find_matching_parent_job(statement_hash: str, std_hash: str, lang: str, look
     # 目录名是时间戳，排序后取最近 lookback 个
     dirs.sort(key=lambda d: d.name, reverse=True)
     for d in dirs[:lookback]:
+        if not request_matches(d, request_fingerprint):
+            continue
         ctx = load_parent_failure_context(d)
         if not ctx:
             continue
@@ -177,10 +217,11 @@ def copy_resume_artifacts(parent_dir: Path, job_dir: Path, resume_info: dict | N
         shutil.copy2(src, dst)
         copied.append(name)
     # Plan 文档也值得复用，避免无 gen 时还白跑一轮 Planner
-    if (parent_dir / "gen_plan.md").is_file():
-        shutil.copy2(parent_dir / "gen_plan.md", job_dir / "gen_plan.md")
-        if "gen_plan.md" not in copied:
-            copied.append("gen_plan.md")
+    for name in ("gen_plan.md", "gen_plan.range_fp"):
+        if (parent_dir / name).is_file():
+            shutil.copy2(parent_dir / name, job_dir / name)
+            if name not in copied:
+                copied.append(name)
 
     if (parent_dir / "statement_simplified.txt").is_file():
         shutil.copy2(
@@ -233,6 +274,7 @@ def try_resume_from_parent(
     problem_statement: str = "",
     std_code: str = "",
     lang: str = "",
+    request_fingerprint: str | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """按客户端指定的 parent_job_id 复用产物（历史任务显式选择）。"""
     parent_id = (parent_job_id or "").strip()
@@ -243,6 +285,12 @@ def try_resume_from_parent(
         job_store.add_progress(
             job,
             f"【复用】指定父任务 {parent_id!r} 目录不存在，按新任务执行。",
+        )
+        return None, ""
+
+    if not request_matches(parent_dir, request_fingerprint):
+        job_store.add_progress(
+            job, "【复用】父任务的完整生成配置不匹配或缺少指纹，按当前要求重新生成。"
         )
         return None, ""
 
@@ -277,8 +325,10 @@ def try_resume_from_parent(
 
     # 有 data.zip 但 special_failed=True：清理特殊产物，复用普通产物，重跑特殊流程
     if (parent_dir / "data.zip").is_file() and _is_special_failed_success(parent_dir):
-        _clean_special_artifacts_for_partial_resume(parent_dir, job_dir)
         copied = copy_resume_artifacts(parent_dir, job_dir, None)
+        # 复制快照还会 restore out；必须在复制/还原后清理，否则旧特殊组会复活。
+        _clean_special_artifacts_for_partial_resume(parent_dir, job_dir)
+        copied = [name for name in copied if (job_dir / name).exists()]
         parent_ctx = load_parent_failure_context(parent_dir) or {}
         resume_info = {
             "v": 1,
@@ -338,6 +388,7 @@ def try_resume(
     lang: str,
     lookback: int = 3,
     prefer_parent_id: str | None = None,
+    request_fingerprint: str | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """尝试复用同题任务。返回 (resume_info, resume_failure_block)。
 
@@ -347,18 +398,26 @@ def try_resume(
     if prefer_parent_id:
         return try_resume_from_parent(
             job, job_dir, prefer_parent_id, problem_statement, std_code, lang,
+            request_fingerprint=request_fingerprint,
         )
 
     stmt_hash = text_hash(problem_statement or "")
     std_hash = text_hash(std_code or "")
     # 自动扫描：先认已成功（有 data.zip），再认失败续跑
-    done_list = find_matching_done_jobs(stmt_hash, std_hash, lang, lookback=max(lookback, 10))
+    done_list = find_matching_done_jobs(
+        stmt_hash, std_hash, lang, lookback=max(lookback, 10),
+        request_fingerprint=request_fingerprint,
+    )
     if done_list:
         return try_resume_from_parent(
             job, job_dir, done_list[0]["parent_job_id"], problem_statement, std_code, lang,
+            request_fingerprint=request_fingerprint,
         )
 
-    auto_parent = find_matching_parent_job(stmt_hash, std_hash, lang, lookback=lookback)
+    auto_parent = find_matching_parent_job(
+        stmt_hash, std_hash, lang, lookback=lookback,
+        request_fingerprint=request_fingerprint,
+    )
     if auto_parent is None:
         job_store.add_progress(job, "【复用】未找到同题历史任务，按新任务执行。")
         return None, ""
@@ -497,12 +556,16 @@ def job_has_downloadable_data(job_dir: Path) -> bool:
     return not _is_special_failed_success(job_dir)
 
 
-def describe_done_job(job_id: str) -> dict[str, Any] | None:
+def describe_done_job(
+    job_id: str, request_fingerprint: str | None = None,
+) -> dict[str, Any] | None:
     """描述一个已成功且可下载的 job；partial（特殊失败）返回 None。"""
     parent_id = (job_id or "").strip()
     if not parent_id:
         return None
     job_dir = JOBS_DIR / parent_id
+    if not request_matches(job_dir, request_fingerprint):
+        return None
     if not job_has_downloadable_data(job_dir):
         return None
     ctx = _load_success_context(job_dir)
@@ -558,7 +621,7 @@ def _clean_special_artifacts_for_partial_resume(
     parent_dir: Path,
     job_dir: Path,
 ) -> None:
-    """部分成功复用：保留普通产物，但清理特殊产物以便重跑特殊流程。"""
+    """部分成功复用：保留 gen/validator，清理特殊源码与旧测例以便重新生成。"""
     to_remove = [
         "gen_special.cpp", "gen_special.exe", "gen_special",
         "gen_special_plan.md", "special_cases.json",
@@ -570,14 +633,12 @@ def _clean_special_artifacts_for_partial_resume(
                 p.unlink()
             except OSError:
                 pass
-    # 清理特殊样例输出与快照，但保留 out.good 的常规测例
+    # 无可靠的特殊组清单，保守清理全部旧测例（含快照），由 batch 重新生成。
     for dname in ("out", "out.good"):
         d = job_dir / dname
         if d.is_dir():
             for f in d.glob("*.in"):
                 try:
-                    # 简单启发：文件名含特殊组（通常 index 在常规组之后）
-                    # 更安全做法：由 batch 阶段重新按 range 生成，这里全部清理
                     f.unlink()
                 except OSError:
                     pass
@@ -617,6 +678,7 @@ def find_matching_done_jobs(
     std_hash: str,
     lang: str,
     lookback: int = 10,
+    request_fingerprint: str | None = None,
 ) -> list[dict[str, Any]]:
     """在最近 lookback 个「有 data.zip」的成功任务中，找出题面/标程/语言匹配的全部项（新→旧）。
 
@@ -639,6 +701,8 @@ def find_matching_done_jobs(
 
     matches: list[dict[str, Any]] = []
     for d in done_dirs:
+        if not request_matches(d, request_fingerprint):
+            continue
         ctx = _load_success_context(d)
         if not ctx:
             ctx = _fingerprint_from_workspace(d)

@@ -120,7 +120,7 @@ class JobRequest(BaseModel):
     skip_resume: bool = False  # 为 True 时强制跳过同题复用，从零重新生成
 
 
-class ResumeCheckRequest(BaseModel):
+class ResumeCheckRequest(JobRequest):
     std_code: str
     lang: str = "python"
     problem_statement: str = ""
@@ -252,11 +252,9 @@ def submit(req: JobRequest):
                         job.status = job_store.JobStatus.DONE
             if job.status == job_store.JobStatus.DONE:
                 try:
-                    from server.runners.resume import write_success_context
+                    from runners.resume import write_success_context
                     special_failed = (
-                        isinstance(result, dict)
-                        and isinstance(result.get("stats"), dict)
-                        and bool(result["stats"].get("special_failed"))
+                        isinstance(result, dict) and bool(result.get("special_failed"))
                     )
                     write_success_context(
                         job_store.JOBS_DIR / job.id,
@@ -312,9 +310,10 @@ def check_resume(req: ResumeCheckRequest):
         raise HTTPException(400, "lang 只支持 python / cpp")
     if not req.std_code.strip():
         raise HTTPException(400, "std_code 不能为空")
-    from server.runners import resume
-    from server.runners.snapshot import detect_artifacts, detect_good_artifacts
+    from runners import resume
+    from runners.snapshot import detect_artifacts, detect_good_artifacts
 
+    fingerprint = resume.generation_fingerprint(req.model_dump())
     stmt_hash = text_hash(req.problem_statement or "")
     std_hash = text_hash(req.std_code or "")
     lookback = max(1, int(req.lookback or 10))
@@ -322,7 +321,7 @@ def check_resume(req: ResumeCheckRequest):
 
     # 1) 显式父任务若已成功且有 data.zip → 直接下载复用
     if prefer:
-        done_info = resume.describe_done_job(prefer)
+        done_info = resume.describe_done_job(prefer, request_fingerprint=fingerprint)
         if done_info:
             return {
                 "can_resume": True,
@@ -334,7 +333,9 @@ def check_resume(req: ResumeCheckRequest):
         parent_dir = job_store.JOBS_DIR / prefer
         if not parent_dir.is_dir():
             parent_dir = resume.JOBS_DIR / prefer
-        if parent_dir.is_dir() and resume._is_special_failed_success(parent_dir):
+        if not resume.request_matches(parent_dir, fingerprint):
+            prefer = ""
+        if prefer and parent_dir.is_dir() and resume._is_special_failed_success(parent_dir):
             level_info = resume.classify_resume_dir(parent_dir)
             disk_arts = detect_good_artifacts(parent_dir) + detect_artifacts(parent_dir)
             return {
@@ -358,6 +359,7 @@ def check_resume(req: ResumeCheckRequest):
     # 2) 扫描同题已成功任务（按成功任务计 lookback），partial 任务按失败续跑处理
     done_list = resume.find_matching_done_jobs(
         stmt_hash, std_hash, req.lang, lookback=lookback,
+        request_fingerprint=fingerprint,
     )
     if done_list:
         top = done_list[0]
@@ -400,6 +402,7 @@ def check_resume(req: ResumeCheckRequest):
 
     match = resume.find_matching_parent_job(
         stmt_hash, std_hash, req.lang, lookback=lookback,
+        request_fingerprint=fingerprint,
     )
     if match is None:
         return {

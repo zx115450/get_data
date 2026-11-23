@@ -199,6 +199,35 @@ class TestWriteCheckDiscipline:
         assert any(isinstance(e[3], str) and "禁止" in e[3] for e in write_events)
 
 
+class TestWriteContentRetry:
+    @pytest.mark.parametrize("tool", [
+        "write_gen", "write_validate", "write_special_gen", "write_special_check", "write_checker",
+    ])
+    def test_nudge_retries_only_failed_tool(self, tool, monkeypatch):
+        monkeypatch.setattr(core.tools, "dispatch", lambda name, args: (
+            f"ERROR: {name} 的 content 来自截断 JSON 恢复，未写入。"
+        ))
+        batches = iter([
+            [_act(tool, {"content": "truncated", "_args_recovered": True})],
+            [_act("finish", {"summary": "done"})],
+        ])
+        snapshots = []
+
+        def chat(messages, schemas):
+            snapshots.append(list(messages))
+            return next(batches)
+
+        monkeypatch.setattr(llm, "chat", chat)
+        core.run(
+            "task", max_steps=3, verbose=False, system_prompt="sys",
+            tool_schemas=[_tool_schema(tool), _finish_schema()],
+        )
+        follow = snapshots[-1][-1]["content"]
+        assert f"只调用一次 {tool}" in follow
+        if tool != "write_gen":
+            assert "只调用一次 write_gen" not in follow
+
+
 class TestTokenBudgetInLoop:
     def test_budget_stops_loop(self, monkeypatch):
         def _boom(messages, schemas):

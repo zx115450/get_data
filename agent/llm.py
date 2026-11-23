@@ -223,13 +223,13 @@ def _embedding_model() -> str:
 def _max_tokens() -> int | None:
     """聊天补全 max_tokens（含 tool arguments）。
 
-    LLM_MAX_TOKENS：正整数启用；0 用默认 16384；负数表示不传该参数。
+    LLM_MAX_TOKENS：正整数启用；0 用默认 24576；负数表示不传该参数。
     """
     n = int(get_settings().llm_max_tokens)
     if n < 0:
         return None
     if n == 0:
-        return 16384
+        return 24576
     return n
 
 

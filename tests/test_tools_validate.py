@@ -1,6 +1,8 @@
 """agent/tools 纯逻辑参数校验（不编译）。"""
 from __future__ import annotations
 
+import pytest
+
 from agent.tools import dispatch
 
 
@@ -16,6 +18,26 @@ def test_write_gen_parse_failed_flag():
         {"_args_parse_failed": True, "_raw_args_preview": "{bad"},
     )
     assert out.startswith("ERROR")
+
+
+@pytest.mark.parametrize("tool", [
+    "write_gen", "write_validate", "write_special_gen", "write_special_check", "write_checker",
+])
+def test_recovered_truncated_source_rejected_without_dispatch(tool, monkeypatch):
+    """截断恢复不得写盘，且提示必须指向真正失败的工具。"""
+    from agent.tools import schema
+
+    called = []
+    monkeypatch.setitem(schema.FUNCTIONS, tool, lambda **kw: called.append(kw))
+    out = dispatch(tool, {
+        "content": '#include "testlib.h"\nint main(){return 0;}',
+        "_args_recovered": True,
+    })
+    assert out.startswith("ERROR")
+    assert "截断" in out
+    assert "未写入" in out
+    assert f"只调用一次 {tool}" in out
+    assert called == []
 
 
 def test_unknown_tool():

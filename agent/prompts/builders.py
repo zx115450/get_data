@@ -19,6 +19,9 @@ from .core import (
     TOOLS_RANGE,
     WORKFLOW,
     WRITE_CONTENT_GATE,
+    SOURCE_PRIORITY,
+    REGULAR_IMPLEMENTATION_CONTRACT,
+    SPECIAL_IMPLEMENTATION_CONTRACT,
 )
 from .stages import (
     CHECKER_CODER_PROMPT,
@@ -76,8 +79,13 @@ def _needs_perf(problem_type: str | list[str] | None, range_json: dict | None) -
     if range_json is None:
         return False
     cons = range_json.get("constraints") or {}
-    for v in cons.values():
-        if isinstance(v, (list, tuple)) and len(v) == 2 and v[1] >= 100000:
+    for value in cons.values():
+        upper = (
+            value.get("max") if isinstance(value, dict)
+            else value[1] if isinstance(value, (list, tuple)) and len(value) == 2
+            else None
+        )
+        if isinstance(upper, (int, float)) and not isinstance(upper, bool) and upper >= 100000:
             return True
     return False
 
@@ -121,6 +129,8 @@ def build_full_prompt(
     parts = [
         COMMON_CORE,
         WRITE_CONTENT_GATE,
+        SOURCE_PRIORITY,
+        REGULAR_IMPLEMENTATION_CONTRACT,
         TOOLS_FULL,
         WORKFLOW,
         CLI_CONTRACT,
@@ -177,7 +187,7 @@ def build_planner_prompt() -> str:
 def _planner_prompt_cached() -> str:
     from .core import RND_NEXT_API_CARD
 
-    return "\n\n".join([PLANNER_PROMPT, RND_NEXT_API_CARD, SCALE, MULTI_TEST, PERF])
+    return "\n\n".join([SOURCE_PRIORITY, PLANNER_PROMPT, RND_NEXT_API_CARD, SCALE, MULTI_TEST, PERF])
 
 def _with_type_modules(base_parts: list[str], problem_type: str | list[str] | None = None) -> str:
     """在通用规则后追加题型模块（tree/graph 等）。
@@ -209,7 +219,8 @@ def build_coder_prompt(problem_type: str | list[str] | None = None) -> str:
 def _coder_prompt_cached(key: tuple[str, ...]) -> str:
     problem_type = list(key) if key else None
     return _with_type_modules(
-        [WRITE_CONTENT_GATE, CODER_PROMPT, RND_NEXT_API_CARD, _CODER_ESSENTIALS],
+        [WRITE_CONTENT_GATE, SOURCE_PRIORITY, REGULAR_IMPLEMENTATION_CONTRACT,
+         CODER_PROMPT, RND_NEXT_API_CARD, _CODER_ESSENTIALS],
         problem_type,
     )
 
@@ -217,10 +228,13 @@ def _coder_prompt_cached(key: tuple[str, ...]) -> str:
 def build_coder_rewrite_prompt(
     problem_type: str | list[str] | None = None,
     failure_text: str = "",
+    *,
+    failure_category: str | None = None,
 ) -> str:
     """骨架重写：样板加本次失败对应的门禁，不再贴整份手册。"""
     return _with_type_modules(
-        [WRITE_CONTENT_GATE, CODER_REWRITE_PROMPT, select_repair_gates(failure_text)],
+        [WRITE_CONTENT_GATE, SOURCE_PRIORITY, REGULAR_IMPLEMENTATION_CONTRACT,
+         CODER_REWRITE_PROMPT, select_repair_gates(failure_text, category=failure_category)],
         problem_type,
     )
 
@@ -232,7 +246,7 @@ def build_checker_planner_prompt() -> str:
 @lru_cache(maxsize=1)
 def build_checker_coder_prompt() -> str:
     """返回 Checker Coder 阶段（带工具）的 System Prompt。"""
-    return CHECKER_CODER_PROMPT
+    return "\n\n".join([WRITE_CONTENT_GATE, CHECKER_CODER_PROMPT])
 
 
 @lru_cache(maxsize=1)
@@ -258,6 +272,8 @@ def build_fixer_prompt() -> str:
 def build_gen_fixer_prompt(
     problem_type: str | list[str] | None = None,
     failure_text: str = "",
+    *,
+    failure_category: str | None = None,
 ) -> str:
     """自检失败后的修复提示：只附与 failure_text 相关的门禁。
 
@@ -265,9 +281,11 @@ def build_gen_fixer_prompt(
     """
     del problem_type
     return "\n\n".join([
+        WRITE_CONTENT_GATE,
+        SOURCE_PRIORITY,
         GEN_FIXER_CORE,
         GEN_FIXER_TOOLS,
-        select_repair_gates(failure_text),
+        select_repair_gates(failure_text, category=failure_category),
     ])
 
 
@@ -278,11 +296,11 @@ def build_special_coder_prompt(problem_type: str | list[str] | None = None) -> s
 
 @lru_cache(maxsize=32)
 def _special_coder_prompt_cached(key: tuple[str, ...]) -> str:
-    problem_type = list(key) if key else None
-    return _with_type_modules(
-        [SPECIAL_CODER_PROMPT, BASE_GEN_RULES_CORE],
-        problem_type,
-    )
+    # 通用题型手册包含普通 gen_plan / validator 任务，Special 只保留中立 API 卡。
+    return "\n\n".join([
+        WRITE_CONTENT_GATE, SOURCE_PRIORITY, SPECIAL_IMPLEMENTATION_CONTRACT,
+        SPECIAL_CODER_PROMPT, RND_NEXT_API_CARD,
+    ])
 
 
 def build_special_fixer_prompt(problem_type: str | list[str] | None = None) -> str:
@@ -292,11 +310,10 @@ def build_special_fixer_prompt(problem_type: str | list[str] | None = None) -> s
 
 @lru_cache(maxsize=32)
 def _special_fixer_prompt_cached(key: tuple[str, ...]) -> str:
-    problem_type = list(key) if key else None
-    return _with_type_modules(
-        [SPECIAL_FIXER_PROMPT, _GEN_INCLUDE_PAIR, _GEN_API_GATE, BASE_GEN_RULES_CORE],
-        problem_type,
-    )
+    return "\n\n".join([
+        WRITE_CONTENT_GATE, SOURCE_PRIORITY, SPECIAL_IMPLEMENTATION_CONTRACT,
+        SPECIAL_FIXER_PROMPT, _GEN_API_GATE, RND_NEXT_API_CARD,
+    ])
 
 
 # 兼容旧入口：默认的完整 prompt（≈原 SYSTEM_PROMPT）

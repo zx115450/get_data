@@ -465,6 +465,27 @@ def run_self_check(
     skip_special: bool = False,
     special_only: bool = False,
 ) -> str:
+    """执行自检并为当前调用记录可复用的普通 fast 凭证。"""
+    from agent.verification import verification_started, verification_finished
+
+    args = dict(fast_mode=fast_mode, tiny_mode=tiny_mode,
+                skip_special=skip_special, special_only=special_only)
+    before = verification_started(**args)
+    try:
+        result = _run_self_check_impl(**args)
+    except BaseException:
+        verification_finished(None, "ERROR")
+        raise
+    verification_finished(before, result)
+    return result
+
+
+def _run_self_check_impl(
+    fast_mode: bool = False,
+    tiny_mode: bool = False,
+    skip_special: bool = False,
+    special_only: bool = False,
+) -> str:
     """按 range.json 做强化自检。
 
     默认完整模式（交付对齐）：

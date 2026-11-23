@@ -22,7 +22,8 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_base_url: str = ""
     llm_model: str = "gpt-4o-mini"
-    llm_max_tokens: int = 16384
+    # 含 tool arguments；gen+validate 并行时 completion 易顶满，默认略抬高
+    llm_max_tokens: int = 24576
     # 单次任务累计 token 上限；0 表示不限制
     llm_max_total_tokens: int = 0
     # 429 / 5xx 重试
