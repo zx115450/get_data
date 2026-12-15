@@ -243,7 +243,7 @@ def run(
             capture_output=True,
             timeout=timeout,
             text=True,
-            shell=True,
+            shell=isinstance(cmd, str),
             cwd=cwd,
         )
 
@@ -256,7 +256,7 @@ def run(
                 capture_output=True,
                 timeout=timeout,
                 text=True,
-                shell=True,
+                shell=isinstance(cmd, str),
                 cwd=cwd,
             )
         return _run_windows(cmd, stdin, timeout, cwd, mem_mb, memory_bytes)
@@ -273,7 +273,7 @@ def _run_posix(
             capture_output=True,
             timeout=timeout,
             text=True,
-            shell=True,
+            shell=isinstance(cmd, str),
             cwd=cwd,
             preexec_fn=_linux_preexec(memory_bytes, stack_bytes),
         )
@@ -285,7 +285,7 @@ def _run_posix(
             capture_output=True,
             timeout=timeout,
             text=True,
-            shell=True,
+            shell=isinstance(cmd, str),
             cwd=cwd,
         )
 
@@ -311,7 +311,7 @@ def _run_windows(cmd, stdin, timeout, cwd, mem_mb: int, memory_bytes: int):
             capture_output=True,
             timeout=timeout,
             text=True,
-            shell=True,
+            shell=isinstance(cmd, str),
             cwd=cwd,
         )
 
@@ -323,7 +323,7 @@ def _run_windows(cmd, stdin, timeout, cwd, mem_mb: int, memory_bytes: int):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            shell=True,
+            shell=isinstance(cmd, str),
             cwd=cwd,
         )
         if not _win_assign_to_job(job, proc.pid):

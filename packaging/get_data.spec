@@ -1,25 +1,34 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 规格：onedir，再交给 Inno Setup 打成安装包。"""
+"""PyInstaller 规格：onedir CLI，再交给 Inno Setup 打成安装包。"""
 from pathlib import Path
+import json
+import sys
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 root = Path(SPECPATH).resolve().parent
+sys.path.insert(0, str(root))
+from knowledge.few_shots_rag import _init_template_corpus
+
+# Existing data/ files may contain local task history from older releases.
+seed = Path(workpath) / "template-seed" / "few_shots_rag_corpus.json"
+seed.parent.mkdir(parents=True, exist_ok=True)
+seed.write_text(json.dumps(_init_template_corpus(distribution=True), ensure_ascii=False), encoding="utf-8")
 
 datas = [
     (str(root / "sandbox"), "sandbox"),
-    (str(root / "data"), "data"),
+    (str(seed), "data"),
     (str(root / ".env.example"), "."),
     (str(root / "packaging" / "使用说明.txt"), "."),
 ]
-datas += collect_data_files("ttkbootstrap")
+datas += collect_data_files("knowledge", includes=["guides/*.md"])
+datas += copy_metadata("opentelemetry-api")
+datas += copy_metadata("opentelemetry-sdk")
 
 hidden = []
 hidden += collect_submodules("uvicorn")
-hidden += collect_submodules("ttkbootstrap")
 hidden += collect_submodules("fastapi")
 hidden += [
-    "gui.app",
     "server.app",
     "server.frozen_runner",
     "config.settings",
@@ -27,10 +36,11 @@ hidden += [
     "websockets",
     "httptools",
     "watchfiles",
+    "opentelemetry.context.contextvars_context",
 ]
 
 a = Analysis(
-    [str(root / "gui.py")],
+    [str(root / "main.py")],
     pathex=[str(root)],
     binaries=[],
     datas=datas,
@@ -53,7 +63,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=True,
     disable_windowed_traceback=False,
 )
 

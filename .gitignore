@@ -21,10 +21,15 @@ build/
 htmlcov/
 *.cover
 
+# ---- 前端 ----
+node_modules/
+frontend/dist/
+
 # ---- 运行时生成（保留 sandbox/ 源码头文件）----
 jobs/
 .cache/
 out/
+generation/
 *.log
 
 # ---- 第三方完整源码树（已 vendoring 到 sandbox/generator.h + checker/）----
@@ -48,9 +53,10 @@ a.out
 *.tar.gz
 *.7z
 
-# ---- IDE / 系统 ----
+# ---- IDE / 系统 / Agent 工作区 ----
 .idea/
 .vscode/
+.claude/
 *.swp
 *.swo
 *~
@@ -67,3 +73,4 @@ _tmp*
 self_check_last_fail.txt
 .workbuddy/
 problems/
+{4}/

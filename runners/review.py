@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from agent import prompts, tools
+from agent import call_chain, prompts, tools
 from agent.core import run as agent_run
 from agent.llm import chat_text
 from agent.tools import BUILTIN_CHECKERS, use_builtin_checker
@@ -318,9 +318,13 @@ def run_checker(
             verified_marker.unlink()
         except OSError:
             pass
-    verify = tools.run_checker_self_check()
+    with call_chain.span("job.checker_verify") as check_span:
+        verify = tools.run_checker_self_check()
+        verified = isinstance(verify, str) and verify.startswith("OK")
+        if not verified:
+            check_span.set_status_error()
     preview = verify if len(verify) <= 1800 else (verify[:1400] + "\n...\n" + verify[-300:])
-    if isinstance(verify, str) and verify.startswith("OK"):
+    if verified:
         verified_marker.write_text("ok\n", encoding="utf-8")
         job_store.add_progress(job, "checker 自检通过，允许打包 checker.zip")
         job_store.add_progress(job, "checker 产物 OK")

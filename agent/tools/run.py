@@ -8,12 +8,17 @@ from .context import (
     _load_range_json,
     _memory_limit_mb,
     _pick_gen_exe,
+    _resolve,
     _resolve_std_cmd,
     _runtime_stack_limit_mb,
-    _std,
     _std_timeout_s,
     _wd,
 )
+
+
+class RawToolOutput(str):
+    """Successful stdout or file contents, which can contain arbitrary diagnostic-looking text."""
+
 
 def run_property_check(input_text: str) -> str:
     """把 input 喂给 check_special；exit 0 → OK，否则 ERROR。"""
@@ -22,7 +27,7 @@ def run_property_check(input_text: str) -> str:
         return "ERROR: check_special 未编译，请先 write_special_check"
     mem_mb = _memory_limit_mb()
     rc, out, err = safe_run(
-        _exe("check_special"),
+        [str(exe.resolve())],
         stdin=input_text if input_text is not None else "",
         timeout=10,
         cwd=str(_wd()),
@@ -44,7 +49,8 @@ def _run_gen_raw(seed: int, typ: str, idx: int, count: int) -> str:
     if not (_wd() / _exe(exe_name)).exists():
         return f"ERROR: {exe_name} 未编译"
     rc, out, err = safe_run(
-        f"{_exe(exe_name)} --seed {seed} --type {typ} --index {idx} --count {count}",
+        [str((_wd() / _exe(exe_name)).resolve()), "--seed", str(seed), "--type", typ,
+         "--index", str(idx), "--count", str(count)],
         timeout=10,
         cwd=str(_wd()),
     )
@@ -93,7 +99,8 @@ def run_gen(seed: int, type: str = "random", index: int = -1, count: int = -1) -
     mem_mb = _memory_limit_mb()
     exe_name = _pick_gen_exe(type)
     rc, out, err = safe_run(
-        f"{_exe(exe_name)} --seed {seed} --type {type} --index {index} --count {count}",
+        [str((_wd() / _exe(exe_name)).resolve()), "--seed", str(seed), "--type", type,
+         "--index", str(index), "--count", str(count)],
         timeout=5,
         cwd=str(_wd()),
         memory_limit_mb=mem_mb,
@@ -125,14 +132,14 @@ def run_gen(seed: int, type: str = "random", index: int = -1, count: int = -1) -
         return f"ERROR gen rc={rc}: {(err or '').strip()}"
     # 允许空 stdout：部分题（EOF 读入、m=0）合法输入就是空文件；
     # 是否合法由后续 validator / 标程判定，不再在此一律 ERROR。
-    return out if out is not None else ""
+    return RawToolOutput(out if out is not None else "")
 
 
 def run_validate(input_text: str) -> str:
     """把 input_text 喂给编译好的 validator 二进制，合法返回 OK，非法返回 stderr。"""
     mem_mb = _memory_limit_mb()
     rc, out, err = safe_run(
-        _exe("validator"),
+        [str((_wd() / _exe("validator")).resolve())],
         stdin=input_text,
         timeout=10,
         cwd=str(_wd()),
@@ -158,7 +165,7 @@ def run_std(input_text: str) -> str:
     timeout = _std_timeout_s(rj)
     mem_mb = _memory_limit_mb(rj)
     rc, out, err = safe_run(
-        _std(), stdin=input_text, timeout=timeout, memory_limit_mb=mem_mb
+        _resolve_std_cmd(), stdin=input_text, timeout=timeout, memory_limit_mb=mem_mb
     )
     if rc != 0:
         if rc == 124:
@@ -175,15 +182,18 @@ def run_std(input_text: str) -> str:
             )
         return f"ERROR std rc={rc}: {err.strip()}"
     # rc==0 时空 stdout 也是合法答案（如仅更新、无查询的操作题）
-    return out or ""
+    return RawToolOutput(out or "")
 
 
 def read_range() -> str:
     """读取 work_dir/range.json 的内容，返回 JSON 字符串。"""
-    p = _wd() / "range.json"
-    if not p.exists():
+    try:
+        p = _resolve("range.json")
+    except (OSError, ValueError, RuntimeError):
+        return "ERROR: range.json 必须位于当前工作目录。"
+    if not p.is_file():
         return f"ERROR: {p} not found"
-    return p.read_text(encoding="utf-8")
+    return RawToolOutput(p.read_text(encoding="utf-8"))
 
 
 def _is_special_type(typ: str) -> bool:

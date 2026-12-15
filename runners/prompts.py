@@ -469,7 +469,7 @@ def build_std_block(std_code: str, lang: str) -> str:
     if len(std_for_prompt) > 12000:
         std_for_prompt = (
             std_code[:6000]
-            + f"\n\n/* ... std 共 {len(std_code)} 字符，中间已省略；完整标程已编译，可用 run_std 实测 ... */\n\n"
+            + f"\n\n/* ... 标程共 {len(std_code)} 字符，中间部分已省略 ... */\n\n"
             + std_code[-4000:]
         )
     return f"\n\n【标程】\n```\n{std_for_prompt}\n```\n"

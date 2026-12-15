@@ -2,7 +2,7 @@
 from pathlib import Path
 from typing import Any, Callable
 
-from agent import tools
+from agent import call_chain, tools
 from pipeline import gen_data, pack
 from pipeline.gen_data import special_enabled
 from pipeline.pack import pack_checker, pack_sources
@@ -135,7 +135,8 @@ def run_batch_and_pack(
 
     job_store.add_progress(job, "【阶段 5/5】打包 zip（仅 .in / .out）")
     meta = {"problem": str(job_dir), "range": produced, "stats": stats}
-    pack.pack(str(out_dir), str(zip_path), meta)
+    with call_chain.span("job.pack", artifact="data"):
+        pack.pack(str(out_dir), str(zip_path), meta)
     job.zip_path = str(zip_path)
     sizes = _collect_artifact_sizes(job_dir, out_dir, zip_path)
     job_store.add_progress(
@@ -145,7 +146,8 @@ def run_batch_and_pack(
     )
 
     try:
-        pack_sources(str(job_dir), str(sources_zip_path))
+        with call_chain.span("job.pack", artifact="sources"):
+            pack_sources(str(job_dir), str(sources_zip_path))
         job.sources_zip_path = str(sources_zip_path)
         if sources_zip_path.is_file():
             sizes["sources_zip"] = sources_zip_path.stat().st_size
@@ -165,7 +167,8 @@ def run_batch_and_pack(
             or (job_dir / ("checker.exe" if os_name_nt() else "checker")).is_file()
         )
         if verified and has_checker_file:
-            pack_checker(str(job_dir), str(checker_zip_path))
+            with call_chain.span("job.pack", artifact="checker"):
+                pack_checker(str(job_dir), str(checker_zip_path))
             job.checker_zip_path = str(checker_zip_path)
             if checker_zip_path.is_file():
                 sizes["checker_zip"] = checker_zip_path.stat().st_size
@@ -274,18 +277,21 @@ def _generate_with_repair(
                 f"（已成功的 {stats.get('ok', 0)} 组已写入 out.good，下次同题可复用）"
             )
 
-        ok, msg = review.run_batch_failure_fix(
-            job,
-            job_dir,
-            stmt_plain,
-            range_plain,
-            produced,
-            failures,
-            on_event,
-            attempt=round_no + 1,
-            max_attempts=max_repair_rounds,
-            special_failures_only=special_failures_only,
-        )
+        with call_chain.span("job.batch_repair", attempt=round_no + 1) as repair_span:
+            ok, msg = review.run_batch_failure_fix(
+                job,
+                job_dir,
+                stmt_plain,
+                range_plain,
+                produced,
+                failures,
+                on_event,
+                attempt=round_no + 1,
+                max_attempts=max_repair_rounds,
+                special_failures_only=special_failures_only,
+            )
+            if not ok:
+                repair_span.set_status_error()
         if not ok:
             raise RuntimeError(f"批量失败自动修复未通过自检: {msg}")
 

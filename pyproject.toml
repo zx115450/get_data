@@ -5,26 +5,39 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "get-data"
 version = "0.1.0"
-description = "ACM 出题测试数据生成工具（Agent + FastAPI + GUI）"
+description = "ACM 出题测试数据生成工具（Agent + FastAPI + Web）"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "openai>=1.0.0",
+    "opentelemetry-sdk>=1.36,<2",
     "python-dotenv>=1.0.0",
     "pydantic-settings>=2.0.0",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
     "python-multipart>=0.0.9",
     "markdown>=3.5",
-    "ttkbootstrap>=1.10.0",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
+minio = ["minio>=7.2.18,<8", "urllib3>=2.2,<3"]
+web = [
+    "pika>=1.3.2,<2",
+    "redis>=6.4,<7",
+    "openai>=1.66.0",
+    "httpx>=0.27,<0.29",
+    "httpcore>=1.0.7,<2",
+    "cryptography>=44,<50",
+    "pydantic>=2.7,<3",
+    "SQLAlchemy>=2.0.40,<2.1",
+    "alembic>=1.13,<2",
+    "psycopg[binary]>=3.2,<4",
+    "argon2-cffi>=23.1,<26",
+]
 
 [project.scripts]
 get-data = "main:main"
-get-data-gui = "gui.app:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -37,12 +50,15 @@ include = [
     "config*",
     "storage*",
     "knowledge*",
-    "gui*",
     "runners*",
 ]
 
 [tool.setuptools]
 py-modules = ["main"]
+
+[tool.setuptools.package-data]
+sandbox = ["*.h"]
+knowledge = ["guides/*.md", "guide_eval.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

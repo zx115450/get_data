@@ -29,12 +29,8 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Source: "..\dist\ACM出数据\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{group}\打开配置目录"; Filename: "{app}"
-
-[Run]
-Filename: "{app}\{#AppExe}"; Description: "启动 {#AppName}"; Flags: nowait postinstall skipifsilent
+Name: "{group}\使用说明"; Filename: "{app}\使用说明.txt"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"

@@ -8,7 +8,7 @@
 
 Windows 可在项目目录打开终端执行上述命令。
 
-完成后用 PyCharm 打开本项目，解释器选 .venv，运行 gui.py 或 python -m gui 即可。
+完成后用 PyCharm 打开本项目，解释器选 .venv，用 CLI（python main.py …）或按 README 启动 Web 工作台。
 
 说明：交互实现集中在本文件；setup.py 是兼容入口与 setuptools 构建桥接。
 包元数据以 pyproject.toml 为准。
@@ -283,20 +283,20 @@ def ensure_venv_and_deps(*, index_url: str = PIP_INDEX_URL, fallback: bool = Tru
 def print_pycharm_tips() -> None:
     vpy = _venv_python()
     _print("\n" + "=" * 56)
-    _print("初始化完成。用 PyCharm 运行：")
+    _print("初始化完成。下一步：")
     _print("  1. File → Open → 选择本项目文件夹")
     _print("  2. Settings → Project → Python Interpreter")
     _print(f"     选择已有解释器: {vpy}")
-    _print("  3. 右键 gui.py → Run 'gui'")
-    _print("  4. 窗口里点「启动服务器」，再填题出数据")
+    _print("  3. CLI 造数：python main.py check-config")
+    _print("     或按 README 启动 Web 工作台（需 PostgreSQL 等）")
     _print("")
-    _print("命令行也可以：")
+    _print("命令行示例：")
     if os.name == "nt":
         _print("  .\\.venv\\Scripts\\activate")
-        _print("  python gui.py")
+        _print("  python main.py check-config")
     else:
         _print("  source .venv/bin/activate")
-        _print("  python gui.py")
+        _print("  python main.py check-config")
     _print("=" * 56)
     _print("提醒：出 C++ 数据需要本机已安装 g++，并在 PATH 中。")
 

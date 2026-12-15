@@ -3,7 +3,65 @@ import pytest
 
 from agent import prompts
 from agent.prompts import builders
-from agent.prompts.core import WRITE_CONTENT_GATE, SOURCE_PRIORITY
+from agent.prompts.core import MATERIALS_SCOPE, WRITE_CONTENT_GATE, SOURCE_PRIORITY
+
+
+@pytest.mark.parametrize("build", [
+    prompts.build_full_prompt, prompts.build_range_prompt, prompts.build_planner_prompt,
+    prompts.build_coder_prompt, prompts.build_coder_rewrite_prompt, prompts.build_gen_fixer_prompt,
+    prompts.build_special_coder_prompt, prompts.build_special_fixer_prompt,
+    prompts.build_checker_planner_prompt, prompts.build_checker_coder_prompt,
+    prompts.build_reviewer_prompt, prompts.build_fixer_prompt,
+])
+def test_material_cannot_override_current_stage(build):
+    assert build().count(MATERIALS_SCOPE) == 1
+
+
+def test_range_entry_points_stop_on_valid_write_and_keep_zero_answer_legal():
+    from server.range_agent import RANGE_ONLY_PROMPT
+
+    for text in (prompts.build_range_prompt(), RANGE_ONLY_PROMPT):
+        assert "成功后系统自动结束" in text
+        assert "答案可以为零" in text
+        assert "写完并确认合法后调用" not in text
+        assert "完成任务必须调 finish" not in text
+    assert "复用" in prompts.build_range_prompt()
+
+
+def test_keyword_hints_require_an_input_guarantee():
+    from knowledge.struct_hints import scan_structural_hints
+
+    count_task = scan_structural_hints("给定一个图，求哈密顿路径数量。")
+    assert "允许的反例" in count_task and "不存在路径的图" in count_task
+    assert "唯一汇点" not in count_task
+    assert "BFS 染色" in scan_structural_hints("输入保证是二分图。")
+    assert not scan_structural_hints("输出两个整数的和。")
+
+
+def test_truncated_standard_source_does_not_advertise_execution_to_planner():
+    from runners.prompts import build_std_block
+
+    excerpt = build_std_block("A" * 7000 + "B" * 7000, "cpp")
+    assert "中间部分已省略" in excerpt and "run_std" not in excerpt
+    assert "A" * 6000 in excerpt and "B" * 4000 in excerpt
+
+
+def test_planner_accounts_for_slots_reserved_by_batch_scheduler():
+    from pipeline.gen_data import pick_type
+    from runners.agent import _build_planner_task, _build_coder_task
+
+    edges = ["edge_n1", "edge_nmax", "chain", "star"]
+    slots = [pick_type(i, 28, edges, scheme_schedule=[("path", 1)]) for i in range(28)]
+    assert slots[:4] == edges and slots[-1] == "special:path"
+    assert slots.count("random") == 23
+    spec = {"count": 28, "edge_cases": edges, "special_schemes": [{"id": "path", "samples_per_scheme": 1}]}
+    _, planner_task = _build_planner_task("", "", "", "", spec, "graph")
+    coder_task = _build_coder_task("", "", "", "", spec, "graph", "")
+    for task in (planner_task, coder_task):
+        assert "random 23 组，--index 为 4 至 26" in task
+    plan = prompts.build_planner_prompt()
+    assert "按实际 random 编号" in plan
+    assert "声明套件内 3^k 组合都要出现" not in plan
 
 
 @pytest.mark.parametrize("build", [

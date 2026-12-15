@@ -1,0 +1,17 @@
+[
+  {"id":"reach","query":"走不到终点怎么造","expected":"graphs/reachability"},
+  {"id":"edges","query":"parallel edges","expected":"graphs/edges"},
+  {"id":"depth","query":"爆栈","expected":"graphs/trees"},
+  {"id":"groups","query":"如何安排多测总长度","expected":"inputs/batches"},
+  {"id":"range","query":"怎么检查 int 溢出","expected":"inputs/ranges"},
+  {"id":"repeat","query":"duplicates","expected":"inputs/repeats"},
+  {"id":"valid","query":"验数据","expected":"checking/validator"},
+  {"id":"tolerance","query":"浮点数精度","expected":"checking/precision"},
+  {"id":"oracle","query":"对拍","expected":"checking/oracle"},
+  {"id":"abstain-zh","query":"办理登机手续","expected":null},
+  {"id":"abstain-en","query":"database connection pool","expected":null},
+  {"id":"path-question","query":"最短路两点之间没有路","expected":"graphs/reachability"},
+  {"id":"ordering","query":"数组倒序","expected":"inputs/repeats"},
+  {"id":"abstain-common","query":"今天如何检查天气预报","expected":null},
+  {"id":"abstain-input","query":"请告诉我怎样输入银行卡号码","expected":null}
+]

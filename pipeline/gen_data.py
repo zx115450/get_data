@@ -8,10 +8,16 @@ import concurrent.futures
 import json
 import os
 import re
+import sys
+import threading
 import time
+from itertools import islice
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from agent import call_chain
 from sandbox.run import EXIT_MEMORY, is_stack_overflow, parse_memory_limit_mb, safe_run
+from utils.runtime_paths import is_frozen
 
 
 def _exe(base: str) -> str:
@@ -181,26 +187,26 @@ def _is_special_type(typ: str) -> bool:
     return t == "special_samples" or t.startswith("special:")
 
 
-def _gen_cmd(work: Path, typ: str = "") -> str:
+def _gen_cmd(work: Path, typ: str = "") -> list[str]:
     """优先用编译好的 gen 二进制，否则回退 python gen.py。
 
     若 typ 为 special_samples / special:<id> 且存在 gen_special 二进制，则使用 gen_special。
     """
     if _is_special_type(typ) and (work / _exe("gen_special")).exists():
-        return _exe("gen_special")
+        return [str((work / _exe("gen_special")).resolve())]
     if (work / _exe("gen")).exists():
-        return _exe("gen")
+        return [str((work / _exe("gen")).resolve())]
     if (work / "gen.py").exists():
-        return "python gen.py"
+        return ["python" if is_frozen() else sys.executable, str((work / "gen.py").resolve())]
     raise FileNotFoundError(f"缺少 {work / _exe('gen')} 或 {work / 'gen.py'}")
 
 
-def _validator_cmd(work: Path) -> str:
+def _validator_cmd(work: Path) -> list[str]:
     """优先用编译好的 validator 二进制，否则回退 python validate.py。"""
     if (work / _exe("validator")).exists():
-        return _exe("validator")
+        return [str((work / _exe("validator")).resolve())]
     if (work / "validate.py").exists():
-        return "python validate.py"
+        return ["python" if is_frozen() else sys.executable, str((work / "validate.py").resolve())]
     raise FileNotFoundError(f"缺少 {work / _exe('validator')} 或 {work / 'validate.py'}")
 
 
@@ -217,7 +223,7 @@ def validate_range_json(rj) -> list:
       - edge_cases: 字符串列表（每个是 gen.py --type 能接受的取值）
     可选字段：
       - std_cmd（后端会强制注入）
-      - time_limit_ms、memory_limit_mb（正整数；缺省由 normalize 补为 5000 / 1024）
+      - time_limit_ms、memory_limit_mb（正整数；缺省由 normalize 补为 5000 / 8192）
       - special_constraints: 字符串列表，题面里提取出的特殊结构约束
         （如 "图是 DAG"、"图必须存在哈密顿路径"）。缺省视为 []。
     """
@@ -325,7 +331,8 @@ def _constraints_have_multi_t(constraints) -> bool:
 
 # 未写时限/内存时的默认（与 GUI / Range 提示一致）
 DEFAULT_TIME_LIMIT_MS = 5000
-DEFAULT_MEMORY_LIMIT_MB = 1024
+# Contestants may still declare smaller limits; local kit generation raises this further at runtime.
+DEFAULT_MEMORY_LIMIT_MB = 8192
 # 常规样例数：由 Range/Agent 自定，不得低于此下限；缺省/非法时回落为此值
 MIN_REGULAR_COUNT = 15
 DEFAULT_REGULAR_COUNT = MIN_REGULAR_COUNT
@@ -381,7 +388,7 @@ def normalize_range_json(rj: dict) -> dict:
 
     若启用特殊样例（special_samples_desc 非空），确保 count 至少为 special_samples_count + 1。
     无多测 T 时剔除 edge_T1 / edge_Tmax 等仅多测边界。
-    缺省补 time_limit_ms=5000、memory_limit_mb=1024。
+    缺省补 time_limit_ms=5000、memory_limit_mb=8192。
     constraints：旧 [min,max] 与半成品对象升级为 {type,min,max[,decimals]}。
     """
     if not isinstance(rj, dict):
@@ -495,6 +502,13 @@ def special_enabled(range_json: dict) -> bool:
     return bool(_selected_scheme_schedule(range_json))
 
 
+def random_indices(count: int, edge_count: int, special_count: int = 0) -> range:
+    """Zero-based batch slots after leading edges and before trailing special cases."""
+    stop = max(0, count - max(0, special_count))
+    start = min(edge_count, max(0, stop - 1))
+    return range(start, stop)
+
+
 def pick_type(i: int, count: int, edge_cases: list, special_count: int = 0,
               scheme_schedule: list[tuple[str, int]] | None = None) -> str:
     """前几组按顺序覆盖边界类型，最后 special 组按方案调度，其余 random。
@@ -506,9 +520,7 @@ def pick_type(i: int, count: int, edge_cases: list, special_count: int = 0,
     if scheme_schedule:
         special_count = sum(n for _, n in scheme_schedule)
     # 除去特殊样例后，至少保留 1 个 random 组
-    random_min = max(1, count - len(edge_cases) - special_count)
-    edge_max = min(len(edge_cases), max(0, count - special_count - random_min))
-    if i < edge_max:
+    if i < random_indices(count, len(edge_cases), special_count).start:
         return edge_cases[i]
     if i >= count - special_count:
         local = i - (count - special_count)
@@ -535,6 +547,16 @@ def generate(range_json: dict, work_dir: str, out_dir: str, verbose: bool = True
     skip_special=True：跳过最后 special_samples_count 组（留给 SpecialCoder 之后补）。
     only_special=True：只生成最后 special_samples_count 组。
     """
+    with call_chain.span("batch.generate") as batch_span:
+        stats = _generate(range_json, work_dir, out_dir, verbose, reuse_existing, skip_special, only_special)
+        for key in ("count", "ok", "bad", "reused"):
+            batch_span.set_attribute(key, stats[key])
+        if stats["bad"]:
+            batch_span.set_status_error()
+        return stats
+
+
+def _generate(range_json, work_dir, out_dir, verbose, reuse_existing, skip_special, only_special):
     if skip_special and only_special:
         raise ValueError("skip_special 与 only_special 不能同时为 True")
 
@@ -585,6 +607,43 @@ def generate(range_json: dict, work_dir: str, out_dir: str, verbose: bool = True
     t0 = time.perf_counter()
     max_retries = 3  # 同类型失败后最多重试几次
 
+    # 同一脚本可按 --type 解析参数。只在本批记录成功运行过的旧接口。
+    legacy_modes: set[tuple[tuple[str, ...], str]] = set()
+    mode_lock = threading.Lock()
+
+    def run_generator(typ: str, seed: int, index: int):
+        command = _gen_cmd(work, typ)
+        basic = [*command, "--seed", str(seed), "--type", typ]
+        indexed = [*basic, "--index", str(index), "--count", str(count)]
+        limits = dict(timeout=gen_timeout_s, cwd=str(work), memory_limit_mb=mem_mb)
+        if len(command) == 1:  # 编译后的生成器使用完整参数。
+            return safe_run(indexed, **limits)
+
+        key = (tuple(command), typ)
+        with mode_lock:
+            legacy = key in legacy_modes
+        short_result = None
+        if legacy:
+            short_result = safe_run(basic, **limits)
+            if short_result[0] == 0:
+                return short_result
+
+        result = safe_run(indexed, **limits)
+        rc, _, err = result
+        rejection = f": error: unrecognized arguments: --index {index} --count {count}"
+        if rc == 2 and err.startswith("usage:") and any(line.endswith(rejection) for line in err.splitlines()):
+            if short_result is not None:
+                return short_result
+            short_result = safe_run(basic, **limits)
+            if short_result[0] == 0:
+                with mode_lock:
+                    legacy_modes.add(key)
+            return short_result
+        if legacy and rc == 0:
+            with mode_lock:
+                legacy_modes.discard(key)
+        return result
+
     def _gen_one(i: int, typ: str, fallback_types: list[str]):
         """生成第 i 组测例（含重试 + 降级类型），返回 (i, success, inp, ans, error_log, input_preview)。"""
         types_to_try = [typ] + [t for t in fallback_types if t and t != typ]
@@ -595,13 +654,7 @@ def generate(range_json: dict, work_dir: str, out_dir: str, verbose: bool = True
             for attempt in range(max_retries + 1):
                 # 重试时换 seed，避免命中同一个随机坏点；index/count 仍保持当前组号
                 seed = i + attempt * count
-                gen_cmd = _gen_cmd(work, try_typ)
-                rc, inp, err = safe_run(
-                    f"{gen_cmd} --seed {seed} --type {try_typ} --index {i} --count {count}",
-                    timeout=gen_timeout_s,
-                    cwd=str(work),
-                    memory_limit_mb=mem_mb,
-                )
+                rc, inp, err = run_generator(try_typ, seed, i)
                 if rc != 0:
                     if rc == 124:
                         last_error = (
@@ -651,7 +704,7 @@ def generate(range_json: dict, work_dir: str, out_dir: str, verbose: bool = True
                 check_exe = work / _exe("check_special")
                 if _is_special_type(try_typ) and check_exe.is_file():
                     rc, _, err = safe_run(
-                        _exe("check_special"),
+                        [str(check_exe.resolve())],
                         stdin=inp,
                         timeout=other_timeout_s,
                         cwd=str(work),
@@ -718,40 +771,51 @@ def generate(range_json: dict, work_dir: str, out_dir: str, verbose: bool = True
             return False
         return True
 
-    todo = [i for i in range(count) if (i + 1) not in existing_pairs and _in_scope(i)]
-    results = []
-    if todo:
-        max_workers = min(8, os.cpu_count() or 1, len(todo))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {}
-            for i in todo:
-                typ = pick_type(i, count, edge_cases, special_count, scheme_schedule)
-                # 降级类型：优先回退到 random，再尝试前几个 edge_case
-                # 特殊样例不降级，避免用 random 冒充特殊约束
-                if _is_special_type(typ):
-                    fallback = []
-                else:
-                    fallback = ["random"] + [e for e in edge_cases[:3] if e != typ]
-                futures[executor.submit(_gen_one, i, typ, fallback)] = i
-            for fut in concurrent.futures.as_completed(futures):
-                results.append(fut.result())
+    def _run_slot(i):
+        typ = pick_type(i, count, edge_cases, special_count, scheme_schedule)
+        # 特殊组不能用 random 降级冒充特殊约束。
+        fallback = [] if _is_special_type(typ) else ["random"] + [e for e in edge_cases[:3] if e != typ]
+        with call_chain.span("batch.case", index=i + 1) as case:
+            result = _gen_one(i, typ, fallback)
+            if not result[1]:
+                case.set_status_error()
+            return result
 
-    # 按索引顺序落盘，保证 .in/.out 文件名顺序稳定
-    results.sort(key=lambda x: x[0])
     failures = []
-    for i, success, inp, ans, err, preview in results:
-        if success:
-            (out / f"{i+1}.in").write_text(inp, encoding="utf-8")
-            (out / f"{i+1}.out").write_text(ans, encoding="utf-8")
-            ok += 1
-        else:
-            bad += 1
-            failures.append({
-                "index": i + 1,
-                "planned_type": pick_type(i, count, edge_cases, special_count, scheme_schedule),
-                "error": err,
-                "input_preview": preview,
-            })
+    remaining = (i for i in range(count) if (i + 1) not in existing_pairs and _in_scope(i))
+    initial = list(islice(remaining, min(8, os.cpu_count() or 1)))
+    if initial:
+        with TemporaryDirectory(prefix=".batch-", dir=out) as staging, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=len(initial)) as executor:
+            staged_input = Path(staging) / "next.in"
+            staged_answer = Path(staging) / "next.out"
+            pending = {executor.submit(call_chain.capture(_run_slot), i) for i in initial}
+            while pending:
+                done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                while done:
+                    i, success, inp, ans, err, preview = done.pop().result()
+                    if success:
+                        staged_input.write_text(inp, encoding="utf-8")
+                        staged_answer.write_text(ans, encoding="utf-8")
+                        # 清除旧答案后再替换输入。写盘中断时，续跑不会复用新旧混对。
+                        answer = out / f"{i+1}.out"
+                        answer.unlink(missing_ok=True)
+                        staged_input.replace(out / f"{i+1}.in")
+                        staged_answer.replace(answer)
+                        ok += 1
+                    else:
+                        bad += 1
+                        failures.append({
+                            "index": i + 1,
+                            "planned_type": pick_type(i, count, edge_cases, special_count, scheme_schedule),
+                            "error": err,
+                            "input_preview": preview,
+                        })
+                    del inp, ans  # 释放本组的大文本，再给空出的槽位提交任务。
+                    next_index = next(remaining, None)
+                    if next_index is not None:
+                        pending.add(executor.submit(call_chain.capture(_run_slot), next_index))
+        failures.sort(key=lambda failure: failure["index"])
 
     elapsed = time.perf_counter() - t0
     # 统计已落盘测例体积（含复用组）

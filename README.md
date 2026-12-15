@@ -3,7 +3,37 @@
 把一道算法题的**标程、题面、输入描述、输出描述**填进去，程序会自动生成测试数据（`1.in` / `1.out` …），并打包成 zip 下载。
 
 适合：出题人、助教、需要批量造数据的同学。  
-不需要会写生成器代码，界面点几下即可。
+日常推荐用 Web 工作台规划方案，再在本机用 CLI 生成数据。
+
+**Web 平台开发中。** 工作台支持逐阶段确认演练和真实方案规划。批准方案后，可导出 `range.json` 或本地生成工具包。准备好本题的生成器和输入校验器后，在可信本机运行以下命令即可生成 `result/data.zip` 和逐组校验报告。将 `--kit` 换成实际下载的文件路径。[工作台联调与验收](docs/对话式造数据平台-Web底座.md)
+
+```powershell
+python main.py gen-kit --kit generation-kit.zip --generator gen.py --validator validate.py --out result
+```
+
+本次新增的下载接口、本机执行规则、数据库迁移修复和测试结果见 [2026-11-26 变更记录](docs/2026-11-26-Web方案导出与本机造数.md)。
+
+Web 工作台支持左侧查看题目、右侧流式对话。在 Ask 里可以点选澄清答案，也可以自己填写。有多种造数方案时，选中一个方向，点击 **采用所选方向**，即可在 Plan 中编辑目标。[Ask → Plan 界面与使用记录](docs/2026-11-27-Web工作台Ask-Plan.md)
+
+左侧 **工作区上下文** 可以按会话和题面版本保存约定。提问前，展开 **本次上下文**，选择便笺和历史问答，预览本次会发给模型的资料。进入 Plan 后可把便笺加入规划目标并继续编辑。[工作区上下文使用与升级说明](docs/2026-11-27-Web工作区上下文.md)
+
+长对话先显示最近 40 条，向上翻页时保留阅读位置。Ask 等待回复时可以起草下一问，网络恢复后继续接收本轮剩余正文。[断线续传与对话性能实测](docs/2026-11-27-Web工作台Ask-Plan.md#长对话断线和连续输入)
+
+Web 用户可在 **模型设置** 填写兼容 OpenAI 的服务地址和 API Key，从服务返回的列表选择模型，并在 **我的用量** 查看 Ask 和 Plan 的 Token 数。管理员可以开通、停用普通账号并按人查看累计用量。[账号、模型配置与部署说明](docs/2026-11-27-Web账号与模型用量.md)
+
+**长期记忆**保存可跨题目使用的个人偏好、历史做法和业务知识。在工作区可以挑选条目、检索出题指南并把原文引用加入便笺。Ask 回复和已调用模型的 Plan 支持查阅模型配置、提示词版本和指南出处。内网部署支持租户管理员、只读服务账号、模型出口名单、运行指标和离线评测。[Agent 工程能力对齐与部署](docs/2026-11-27-Agent工程对齐.md)
+
+API 和 Worker 可共用 Redis 缓存最近的 Ask 历史、已选工作区便笺和个人长期记忆正文。PostgreSQL 继续管理账号权限、当前版本和遗忘操作。设置 `GET_DATA_WEB_REDIS_URL` 即可启用，默认缓存 5 分钟。[Redis 上下文与记忆缓存配置](docs/2026-11-27-Redis上下文与记忆缓存.md)
+
+Ask 和 Plan 从 PostgreSQL 领取任务，可通过 Worker 的 `--queue ask` 和 `--queue plan` 分别部署。用 `python -m server.web.metrics --queues` 查看积压及领取等待 P95。**归档 / 生成 Outbox** 推荐 `python -m server.web.dispatch_worker publish` 统一投递，再分别 `archive_worker consume` / `generation_worker consume`；工作台可查看排队与结果。[Worker 部署、队列指标与异步归档配置](docs/2026-11-27-Worker分队列与RabbitMQ选型.md)
+
+范围规划、Agent 工具调用、自检与 CLI 批跑的改动及复验命令见[造数提示词与 Agent 执行循环](docs/2026-11-26-造数提示词与Agent执行循环.md)。
+
+CLI 批量造数的内存占用、旧 Python 生成器提速实测及复测方法见[批量造数性能优化记录](docs/2026-11-27-批量造数性能优化.md)。
+
+本地任务会将各阶段、模型请求、工具和测例的调用关系写入任务目录，可用 `python main.py trace-job jobs/<job_id>` 查看。[调用链使用与变更记录](docs/2026-11-27-OpenTelemetry调用链.md)
+
+在工作台展开 **查看调用链** 可定位排队、审批、Worker 尝试和模型派发。已批准方案的 **制品目录与校验** 显示文件大小、SHA-256 和归档位置。小型导出文件默认存 PostgreSQL，也可接入私有 MinIO。本机执行下载的工具包时加上 `--trace-dir traces`，即可按同一个 Trace ID 追到逐组造数。[调用链、文件归档与 MinIO 配置](docs/2026-11-27-Agent调用链与MinIO文件管理.md)
 
 ---
 
@@ -61,7 +91,7 @@ python setup.py --deps-only --upgrade
 
 可从其它目录通过脚本的绝对路径执行，安装目标始终是本项目的 `.venv`。不关闭 TLS 校验，也不修改全局 pip 配置。
 
-3. 用 **PyCharm** 打开项目文件夹 → 解释器选 `.venv` → 运行 `gui.py`（或 `python -m gui`）。
+3. 用 **PyCharm** 打开项目文件夹 → 解释器选 `.venv` → 用 `python main.py …`，或按文档启动 Web 工作台。
 
 ### 方式 B：手动安装
 
@@ -162,27 +192,37 @@ cd F:\py_project\get_data
 .\.venv\Scripts\activate
 ```
 
-2. 启动界面（任选其一）：
+2. 任选一种方式：
+
+**CLI（本机造数）**
 
 ```powershell
-python gui.py
-# 或
-python -m gui
+python main.py check-config
+python main.py gen --problem problems/example --out out --zip data.zip
+# 或使用 Web 导出的工具包：
+python main.py gen-kit --kit generation-kit.zip --generator gen.py --validator validate.py --out result
 ```
 
-3. 窗口打开后，先点顶部的 **「启动」**  
-   - 状态显示端口与 PID 即表示后端已就绪  
-   - 不用了可以点 **「停止」**
+**Web 工作台（Ask / Plan）**
 
-> 也可以不用 GUI 按钮，另开一个终端执行：  
-> `python -m server`  
-> 或 `python -m uvicorn server.app:app --host 127.0.0.1 --port 8000`
+需先准备 PostgreSQL，再按 [Web 底座文档](docs/对话式造数据平台-Web底座.md#本地准备可延后) 启动 API、Worker 与前端。
+
+旧版 HTTP API（兼容）仍可用：
+
+```powershell
+python -m server
+# 或
+python -m uvicorn server.app:app --host 127.0.0.1 --port 8000
+```
 
 ---
 
 ## 五、出一套数据（完整流程）
 
-按左侧导航从「1. 标程」到「5. 数据方案」填写，填完点顶部 **「提交生成」**。
+推荐路径：Web 工作台澄清并批准方案 → 下载 `generation-kit` → 本机 `gen-kit` 出 zip。  
+也可用 CLI 对已有题目目录直接跑流水线（见「七、命令行与运维」）。
+
+下面按题目资料字段说明输入内容（标程 / 题面 / 输入输出 / 数据方案）。
 
 ### 1. 标程
 
@@ -238,8 +278,7 @@ python -m gui
 
 **何时算「已有方案」？**
 
-- GUI：测例组数 `count > 0`，且至少有一个变量约束（constraints 非空）
-- 后端：提交体里带了合法的 `range_json`（含非空 `constraints`），并通过结构校验
+- 提交体里带了合法的 `range_json`（`count > 0` 且 `constraints` 非空），并通过结构校验
 
 ### 6. 提交生成
 
@@ -278,8 +317,8 @@ python -m gui
 注意：
 
 - 只比对原文指纹，不看语义；题面或标程改一个字就不算同题
-- GUI 日志里的「最近 10 个成功任务中未找到同题 data.zip」属于第 1 类检查
-- 因此：即使 GUI 没填「数据方案」，也可能因第 2 类复用而跳过写 range
+- 日志里的「最近 10 个成功任务中未找到同题 data.zip」属于第 1 类检查
+- 因此：即使本次没提供数据方案，也可能因第 2 类复用而跳过写 range
 
 ---
 
@@ -311,7 +350,7 @@ Special Judge 或内置比较器产物（`checker.cpp` / 可执行文件 / `test
 
 ## 七、命令行与运维
 
-根目录 `main.py` 是 **CLI 入口**（不是 GUI）。必须带子命令，例如：
+根目录 `main.py` 是 **CLI 入口**。必须带子命令，例如：
 
 ```powershell
 python main.py check-config
@@ -334,6 +373,10 @@ python main.py analyze-traces
 python main.py analyze-traces --jobs-dir jobs --top 20
 python main.py analyze-traces --json > trace_report.json
 
+# 查看一项任务中的调用耗时和失败位置（替换为实际任务目录）
+python main.py trace-job jobs/<job_id>
+python main.py trace-job jobs/<job_id> --errors-only
+
 # 对已有 range.json 的题目目录跑 CLI 流水线（开发用）
 python main.py gen --problem problems/example --out out --zip data.zip
 
@@ -341,13 +384,7 @@ python main.py gen --problem problems/example --out out --zip data.zip
 python main.py demo
 ```
 
-日常出数据请用 GUI：
-
-```powershell
-python gui.py
-# 或
-python -m gui
-```
+日常出数据用 Web 工作台规划，或直接用上面的 CLI。
 
 跑单元测试（不依赖真 LLM）：
 
@@ -358,7 +395,6 @@ python -m pytest
 安装后也可使用入口脚本（若已 `pip install -e .`）：
 
 - `get-data` → 等同 `python main.py …`
-- `get-data-gui` → 等同 `python -m gui`
 
 ---
 
@@ -366,13 +402,13 @@ python -m pytest
 
 ```text
 get_data/
-├── gui/                 # 桌面界面（python -m gui / gui.py）
-├── server/              # FastAPI HTTP（python -m server）；部分文件为兼容转发
+├── frontend/            # Web 工作台（Vue）
+├── server/              # FastAPI：旧 HTTP + server/web 工作台 API
 ├── runners/             # 出题任务编排（run_job → 各阶段）← 编排逻辑以这里为准
 ├── agent/               # LLM Agent 循环、tools、prompts/
 ├── pipeline/            # 批跑 gen → 打包 zip（不调 LLM）
-├── storage/             # 题库 / Job / GUI 会话持久化
-├── knowledge/           # few-shot / RAG / 结构提示
+├── storage/             # 题库 / Job 持久化
+├── knowledge/           # few-shot / RAG / 结构提示 / guides
 ├── config/              # pydantic-settings 启动校验
 ├── sandbox/             # testlib.h、generator.h、内置 checker
 ├── utils/               # markup 等
@@ -383,9 +419,8 @@ get_data/
 ├── data/                # RAG 语料等共享数据
 ├── problems/            # 本地题库工作区
 ├── jobs/                # 运行时任务目录（勿提交密钥与大体量产物）
-├── .cache/              # 本地缓存（含 GUI 草稿会话；已 gitignore）
+├── .cache/              # 本地缓存（已 gitignore）
 ├── main.py              # CLI（必须带子命令）
-├── gui.py               # 兼容入口 → gui.app
 ├── setup.py             # 交互初始化（非 setuptools 打包脚本）
 ├── pyproject.toml       # 包元数据、依赖、pytest、入口脚本
 ├── requirements.txt     # 依赖列表镜像
@@ -395,7 +430,7 @@ get_data/
 依赖方向概览：
 
 ```text
-gui / main / server(HTTP)
+main / server(HTTP|web)
         ↓
    runners  →  agent + pipeline
         ↓
@@ -412,24 +447,23 @@ gui / main / server(HTTP)
 
 说明：
 
-- GUI 草稿会话保存在 `.cache/gui_session.json`（不再放项目根目录）
 - `server/job_store.py`、`server/few_shots*.py`、`server/runners/*` 等仍可能是薄兼容层，新代码请直接 import 上表路径
-- 根目录已不再提供 `problem_store.py`；`gui/session.py` 也已移除
+- 根目录已不再提供 `problem_store.py`；桌面 GUI 已移除
 
 ---
 
 ## 九、常见问题
 
-### 1. 点「启动」失败 / 提交报连不上
+### 1. 旧 HTTP API / Web 连不上
 
-- 确认已点过顶部 **启动**，状态不是「未启动」
-- 确认 `.env` 里 `SERVER_PORT=8000` 没有被别的程序占用
-- 关掉后再点一次「启动」（会先清理占用该端口的进程）
+- CLI 造数不依赖本地 HTTP；直接跑 `python main.py …` 即可
+- 若启动了 `python -m server`，确认 `.env` 里 `SERVER_PORT=8000` 未被占用
+- Web 工作台按 [Web 底座文档](docs/对话式造数据平台-Web底座.md#本地准备可延后) 检查 PostgreSQL、API（8001）与前端（5173）
 
 ### 2. 提示找不到 g++ / 编译失败
 
 - 终端执行 `g++ --version`，确认已安装并加入 PATH
-- 改完 PATH 后要**重新打开** GUI / 终端
+- 改完 PATH 后要**重新打开**终端
 
 ### 3. 提示 API Key 无效 / 401 / 余额不足
 
@@ -463,10 +497,10 @@ gui / main / server(HTTP)
 ```powershell
 cd 项目目录
 .\.venv\Scripts\activate
-python gui.py
+python main.py check-config
 ```
 
-再点「启动」即可。若拉取了新代码且依赖有变，再执行一次：
+若拉取了新代码且依赖有变，再执行一次：
 
 ```powershell
 pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple --no-build-isolation
@@ -478,11 +512,7 @@ pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple --no-build-i
 
 ### 9. 裸跑 `python main.py` 报 `cmd` 必填？
 
-正常。`main.py` 是 CLI，必须带子命令（见「七、命令行与运维」）。要开界面请用 `python gui.py`。
-
-### 10. GUI 关掉后草稿去哪了？
-
-保存在 `.cache/gui_session.json`。删掉该文件只影响「下次打开是否恢复未写入题库的编辑」，不影响 `problems/` 与 `jobs/`。
+正常。`main.py` 是 CLI，必须带子命令（见「七、命令行与运维」）。Web 工作台见上文「四、启动软件」。
 
 ---
 
@@ -490,8 +520,8 @@ pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple --no-build-i
 
 请打包 / 分享这些：
 
-- `agent/`、`server/`、`runners/`、`pipeline/`、`storage/`、`knowledge/`、`gui/`、`utils/`、`config/`、`sandbox/`（含 `testlib.h`、`generator.h`、内置 checker 源码）、`data/`、`docs/`、`tests/`、`scripts/`
-- `gui.py`、`main.py`、`pyproject.toml`、`requirements.txt`、`.env.example`、`.gitignore`、`README.md`、`setup.py`（或 `scripts/bootstrap_env.py`）、`setup.bat`
+- `agent/`、`server/`、`runners/`、`pipeline/`、`storage/`、`knowledge/`、`frontend/`、`utils/`、`config/`、`sandbox/`（含 `testlib.h`、`generator.h`、内置 checker 源码）、`data/`、`docs/`、`tests/`、`scripts/`
+- `main.py`、`pyproject.toml`、`requirements.txt`、`.env.example`、`.gitignore`、`README.md`、`setup.py`（或 `scripts/bootstrap_env.py`）、`setup.bat`
 
 其中 **`data/few_shots_rag_corpus.json`** 是 RAG few-shot 语料（含历史优质范例与向量）。  
 别人拿到后首次运行会自动加载，有助于提高生成准确性。你本地成功出题后，语料会同步写回这个文件，记得一并提交 / 打包。
@@ -500,7 +530,7 @@ pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple --no-build-i
 
 - `.env`（含你的密钥）
 - `.venv/`（对方自己装）
-- `jobs/`、`.cache/`（本地运行副本与 GUI 草稿；种子在 `data/` 里已够用）
+- `jobs/`、`.cache/`（本地运行副本；种子在 `data/` 里已够用）
 
 对方按本文「二、安装」和「三、配置」操作即可。
 
@@ -512,11 +542,9 @@ pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple --no-build-i
 
 ```text
 装 Python + g++
-  → python setup.py（或双击 setup.bat）填 API、装依赖（清华镜像 + editable --no-build-isolation）
-  → 运行 gui.py（或 python -m gui），点「启动」
-  → 填标程 / 题面 / 输入描述（可选输出描述、数据方案）
-  → 可选「一键美化」
-  →「提交生成」→「下载 zip」
+  → python setup.py（或双击 setup.bat）填 API、装依赖
+  → CLI：python main.py gen / gen-kit …
+  → 或启动 Web 工作台：Ask → Plan → 导出 kit → 本机 gen-kit
 ```
 
-遇到卡住的步骤，把界面里的报错原文发给会用的同学，通常都能很快定位。
+遇到卡住的步骤，把终端或工作台里的报错原文发给会用的同学，通常都能很快定位。

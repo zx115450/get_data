@@ -1,46 +1,26 @@
-"""题面特殊结构约束的扫描与提醒。
-
-range 规划阶段和 gen/validator 编写阶段都会用到：
-- range_agent 用它给 LLM 一份「题面里命中了哪些结构约束」的提示，让 LLM 把约束写进 range.json 的 special_constraints 字段；
-- runner 用它给写 gen 的 Agent 一份针对性提醒，确保 gen 真正保证该性质。
-
-两边共用同一份关键词表，避免重复维护。
-提示中优先推荐 ACM-generator（generator.h）API，减少 LLM 手写慢/错的构造。
-"""
-
-# 题面里出现这些关键词时，说明题目对图/序列的结构有「特殊约束」。
-# 这种约束往往是标程算法的隐含假设（比如「哈密顿路径计数」标程可能假设图存在唯一拓扑序），
-# 生成器必须真正保证该性质，否则数据虽然格式合法但语义错误，标程答案无意义。
-# 每条命中后追加的提醒会拼到 task 里，让 Agent 在写 gen 时显式处理。
+"""按题面关键词提供构造建议。输入保证由题目原文决定。"""
 _STRUCT_CONSTRAINT_HINTS = [
     {
         "keywords": ("哈密顿", "hamilton", "hamiltonian"),
         "title": "哈密顿路径/回路",
         "hint": (
-            "题面涉及哈密顿路径/回路。生成器不能只造普通图：必须保证生成的图"
-            "「真的存在哈密顿路径/回路」，否则标程算出的答案与题意不符。"
-            "推荐做法：先固定一条总序链（可用 unweight::Chain 作骨架）保证存在性，"
-            "再在链上随机加前向边（i<j）扩充边数；validator 用 ensuref 显式校验"
-            "「图存在哈密顿路径」或至少校验「存在唯一汇点 / 拓扑序覆盖所有点」。"
-            "edge_cases 至少含 edge_hamiltonian_chain（纯链）和 edge_hamiltonian_extra（链+额外边）。"
+            "若输入保证存在哈密顿路径，先排列全部顶点并连成链，再按图的其他约束加边；"
+            "若保证存在回路，还要连接首尾。若任务是判定或计数，按题面允许的范围覆盖不存在路径的图。"
         ),
     },
     {
         "keywords": ("欧拉", "euler", "eulerian"),
         "title": "欧拉路径/回路",
         "hint": (
-            "题面涉及欧拉路径/回路。生成器必须保证图满足欧拉条件"
-            "（无向图：0 或 2 个奇度点；有向图：入度出度匹配或恰一对源汇）。"
-            "推荐做法：先构造一条欧拉回路/路径作为骨架，再在保持度数平衡的前提下加边。"
-            "validator 用 ensuref 校验度数条件。"
-            "edge_cases 至少含 edge_euler_circuit 和 edge_euler_path。"
+            "若输入保证存在欧拉路径或回路，校验所有非孤立点在底层无向图中连通，"
+            "并按有向/无向及路径/回路核对相应度数条件。若任务是判断存在性，保留题面允许的反例。"
         ),
     },
     {
         "keywords": ("平面图", "planar"),
         "title": "平面图",
         "hint": (
-            "题面要求图是平面图。生成器不能用任意随机图：必须保证可平面嵌入"
+            "若输入保证是平面图，构造时应保证可平面嵌入"
             "（如外平面图、链+局部边、K4 子结构受控）。"
             "推荐：unweight::Chain / Tree / GridGraph 作为骨架，避免 K5/K3,3。"
             "validator 用 ensuref 校验边数 <= 3n-6（n>=3）作为必要条件，"
@@ -51,7 +31,7 @@ _STRUCT_CONSTRAINT_HINTS = [
         "keywords": ("竞赛图", "tournament"),
         "title": "竞赛图",
         "hint": (
-            "题面要求图是竞赛图（完全有向图，每对点恰好一条有向边）。"
+            "若输入是竞赛图，每对点恰好一条有向边。"
             "生成器必须输出恰好 n*(n-1)/2 条边且每对 (u,v) 恰有一条。"
             "推荐做法：枚举所有 (u,v) u<v，随机决定方向。validator 用 ensuref 校验边数与方向唯一性。"
         ),
@@ -60,7 +40,7 @@ _STRUCT_CONSTRAINT_HINTS = [
         "keywords": ("二分图", "bipartite"),
         "title": "二分图",
         "hint": (
-            "题面要求图是二分图。优先用 unweight::BipartiteGraph(n, m)；"
+            "若输入是二分图，可用 unweight::BipartiteGraph(n, m)；"
             "或手写：先随机划分左右部，再只在左右部之间连边。"
             "validator 用 ensuref + BFS 染色校验无奇环。"
             "edge_cases 至少含 edge_bipartite_balanced 和 edge_bipartite_unbalanced。"
@@ -70,15 +50,15 @@ _STRUCT_CONSTRAINT_HINTS = [
         "keywords": ("弦图", "chordal"),
         "title": "弦图",
         "hint": (
-            "题面要求图是弦图（每个长度>=4 的环都有弦）。生成器推荐用「完美消除序」构造："
-            "按序加点，每个新点连到之前某区间内的所有点。validator 校验存在完美消除序。"
+            "若输入是弦图，可按完美消除序的逆序加点，使每个新点已有的邻居构成团。"
+            "validator 校验存在完美消除序。"
         ),
     },
     {
         "keywords": ("连通图", "connected", "保证连通"),
         "title": "连通图",
         "hint": (
-            "题面要求图连通。推荐：先 unweight::Tree 作生成树骨架，再加额外边；"
+            "若输入保证无向图连通，可先用 unweight::Tree 作生成树骨架，再加额外边；"
             "或 unweight::Graph 并确保连通参数。validator 用 ensuref + 并查集/BFS 校验连通分量数=1。"
             "edge_cases 至少含 edge_connected_tree 和 edge_connected_dense。"
         ),
@@ -87,7 +67,7 @@ _STRUCT_CONSTRAINT_HINTS = [
         "keywords": ("DAG", "有向无环", "directed acyclic", "拓扑"),
         "title": "DAG / 有向无环图",
         "hint": (
-            "题面要求图是 DAG。优先用 unweight::DAG(n, m)；"
+            "若输入保证是 DAG，可用 unweight::DAG(n, m)；"
             "或手写：固定顶点排列作拓扑序，只在前向（i<j）连边。"
             "validator 用 ensuref + Kahn 拓扑校验无环。"
             "edge_cases 至少含 edge_dag_chain（纯链）和 edge_dag_extra（链+前向边）。"
@@ -100,7 +80,7 @@ _STRUCT_CONSTRAINT_HINTS = [
         ),
         "title": "有根有向树",
         "hint": (
-            "题面要求有根有向树（根 R、边由父亲指向孩子）。生成器禁止无根默认："
+            "若输入是从根 R 向外定向的树，生成器须保留父亲指向孩子的方向："
             "unweight::Tree t(n); t.set_is_rooted(true); t.set_root(R); t.set_output_root(false); "
             "t.gen(); 再 cout << t 或按 e.u()→e.v() 打印（边须父→子）。"
             "Chain/Flower 需要方向时同样 set_is_rooted(true)+set_root(R)。"
@@ -113,10 +93,10 @@ _STRUCT_CONSTRAINT_HINTS = [
         "keywords": ("树", "tree"),
         "title": "树",
         "hint": (
-            "题面要求图是树（n-1 条边、连通、无环）。优先用 generator.h："
+            "若输入是树（n-1 条边、连通、无环），可用 generator.h："
             "unweight::Tree / Chain（链）/ Flower（菊花）/ FlowerChain / MaxSonTree。"
             "仅当题面为无向树（无根、无父→子方向）时，才可裸写 t.gen(); cout << t；"
-            "若题面写根 / 父亲 / 有向边 / u→v，禁止无根默认，必须按「有根有向树」提醒："
+            "若输入边明确要求父亲在前、孩子在后，可按「有根有向树」提醒定向："
             "set_is_rooted(true); set_root(R); set_output_root(false); 再 gen()。"
             "自定义顺序用 for (auto &e : t.edges())。"
             "get_edges() / t.shuffle() 不存在，写错会编译失败。"
@@ -127,15 +107,15 @@ _STRUCT_CONSTRAINT_HINTS = [
         "keywords": ("凸包", "convex hull", "convex"),
         "title": "凸包 / 点集几何",
         "hint": (
-            "题面涉及凸包或平面点集。优先用 ConvexHull<int> / SimplePolygon<int> / RandomPoints<int>，"
-            "set_xy_limit 后 gen()，cout << obj 输出。validator 校验点数与坐标范围，必要时校验凸性。"
+            "若输入保证是凸多边形，可用 ConvexHull<int>。若任务是求点集凸包，"
+            "按题面允许的范围生成内部点、共线点等，validator 只校验输入点的约束。"
         ),
     },
     {
         "keywords": ("基环树", "伪树", "pseudotree", "cactus", "仙人掌"),
         "title": "基环树 / 仙人掌",
         "hint": (
-            "题面涉及基环树或仙人掌。优先用 unweight::PseudoTree / PseudoInTree / PseudoOutTree / Cactus。"
+            "若输入保证是基环树或仙人掌，可按确切类型选 unweight::PseudoTree / PseudoInTree / PseudoOutTree / Cactus。"
             "validator 按题意校验环数/块结构。"
         ),
     },
@@ -158,27 +138,19 @@ def scan_structural_hints(text: str) -> str:
                 break
     if not hits:
         return ""
-    lines = ["\n\n【题面特殊结构约束 — 生成器必须显式保证】"]
+    lines = ["\n\n【结构关键词的构造建议】只有题面明确给出输入保证时，才在所有对应输入及 validator 中落实。"
+             "性质若只出现在查询、计数、输出要求或样例中，须保留题面允许的反例。"]
     seen_titles = set()
     for spec in hits:
         if spec["title"] in seen_titles:
             continue
         seen_titles.add(spec["title"])
         lines.append(f"\n● {spec['title']}\n{spec['hint']}")
-    lines.append(
-        "\n以上结构约束必须在 gen.cpp 的对应 --type 分支里真正实现，"
-        "优先 #include \"generator.h\" 使用对应 API，"
-        "并在 validator.cpp 用 ensuref 显式校验；不要只写 random 分支指望碰运气。"
-    )
     return "".join(lines)
 
 
 def scan_structural_titles(text: str) -> list[str]:
-    """扫题面文本，返回命中的结构约束标题列表（去重保序）。
-
-    供 range_agent 把命中的约束名写进 range.json 的 special_constraints 字段，
-    让后续 gen/validator 编写阶段能看到一份明确的约束清单。
-    """
+    """返回命中的结构关键词标题，供规划阶段回查题面，去重保序。"""
     if not text:
         return []
     low = text.lower()

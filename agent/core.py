@@ -10,10 +10,16 @@
 每步最多一次 write_checker，自检通过后禁止再写。
 """
 import concurrent.futures
+import json
+from functools import wraps
 
-from . import llm, prompts, tools
+from . import call_chain, llm, prompts, tools
 from . import trace as agent_trace
 from .budget import CodingBudgetExceeded, consume_coding_call
+from .tools.context import _exe
+from .tools.run import RawToolOutput
+from .tools.schema import _invoke_text_tool
+from .tools.write import delegated_writer
 
 # 默认完整版：兼容旧代码，仍可用 system_prompt 覆盖。
 SYSTEM_PROMPT = prompts.default_full_prompt
@@ -24,7 +30,9 @@ _WRITE_CODE_TOOLS = frozenset({
     "write_validate", "write_file",
 })
 
-_CHECKER_WRITE_TOOLS = frozenset({"write_checker"})
+_CHECKER_WRITE_TOOLS = frozenset({"write_checker", "use_builtin_checker", "use_checker_template"})
+_KNOWN_TOOLS = frozenset(tools.FUNCTIONS)
+_MUTATING_TOOLS = _WRITE_CODE_TOOLS | _CHECKER_WRITE_TOOLS | {"write_range", "run_self_check", "run_checker_self_check"}
 
 
 # 阶段切换提示词
@@ -74,7 +82,7 @@ def _filter_schemas(schemas: list, deny_names: set[str] | frozenset[str]) -> lis
         name = (s.get("function") or {}).get("name", "")
         if name not in deny_names:
             out.append(s)
-    return out if out else schemas
+    return out
 
 
 def _schema_tool_names(schemas: list | None) -> set[str]:
@@ -89,7 +97,25 @@ def _schema_tool_names(schemas: list | None) -> set[str]:
 def _is_range_only_schemas(schemas: list | None) -> bool:
     """当前可用工具是否仅为 write_range + finish（range-only 阶段）。"""
     names = _schema_tool_names(schemas)
-    return bool(names) and names <= {"write_range", "finish"}
+    return "write_range" in names and names <= {"write_range", "finish"}
+
+
+def is_failure_summary(summary: object) -> bool:
+    if not isinstance(summary, str):
+        return False
+    text = summary.strip()
+    return any(text.startswith(prefix) and text[len(prefix):].strip()
+               for prefix in ("失败：", "失败:", "ERROR:"))
+
+
+def _valid_range_on_disk() -> bool:
+    from pipeline.gen_data import validate_range_json
+
+    try:
+        data = json.loads((tools._wd() / "range.json").read_text(encoding="utf-8"))
+        return not validate_range_json(data)
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def _norm_read_path(path: str) -> str:
@@ -154,6 +180,40 @@ def _truncate_for_messages(name: str, result: str) -> str:
     return result
 
 
+def _traced_run(implementation):
+    @wraps(implementation)
+    def traced(*args, **kwargs):
+        with call_chain.span("agent.run") as operation:
+            summary = implementation(*args, **kwargs)
+            if is_failure_summary(summary) or summary.startswith("预算用尽"):
+                operation.set_status_error()
+            return summary
+    return traced
+
+
+def _tool_failed(result: str) -> bool:
+    return not isinstance(result, RawToolOutput) and result.startswith(("ERROR", "FAIL", "checker TIMEOUT"))
+
+
+def _call_tool(name, args, step, *, function=None, automatic=False):
+    tool = name if name in _KNOWN_TOOLS else "other"
+    with call_chain.span("agent.tool", tool=tool, step=step, auto=automatic) as operation:
+        agent_trace.audit_tool("started", tool, step, arguments=args, automatic=automatic)
+        try:
+            result = _invoke_text_tool(name, function, args) if function is not None else tools.dispatch(name, args)
+            if name == "write_range" and result.startswith("OK") and not _valid_range_on_disk():
+                result = "ERROR: range.json 校验失败：磁盘上没有可通过结构校验的方案。"
+        except BaseException:
+            agent_trace.audit_tool("finished", tool, step, status="interrupted", automatic=automatic)
+            raise
+        failed = _tool_failed(result)
+        agent_trace.audit_tool("finished", tool, step, result=result, status="error" if failed else "ok", automatic=automatic)
+        if failed:
+            operation.set_status_error()
+        return result, call_chain.current_ids()
+
+
+@_traced_run
 def run(
     task: str,
     max_steps: int = 30,
@@ -208,6 +268,9 @@ def run(
     返回:           finish 的 summary，或 "预算用尽"
     """
     _sc_args = dict(self_check_args or {})
+    manual_check_args = dict(_sc_args)
+    if self_check_fast or write_check_discipline:
+        manual_check_args["fast_mode"] = True
     if system_prompt is None and stage_prompts is None:
         system_prompt = SYSTEM_PROMPT
 
@@ -244,26 +307,26 @@ def run(
     # 门禁状态：快速自检是否已通过（通过后禁止再写）
     check_ok = False
     checker_check_ok = False
-    # range-only：write_range 成功后自动结束；失败可在后续步骤重写（每步最多一次）
-    range_only = _is_range_only_schemas(schemas)
-    range_done = False
     # 同一 Agent 轮次内已成功读过的路径，禁止重复 read_file（如两次 gen_plan.md）
     read_paths_ok: set[str] = set()
+    executed_requests: set[tuple[str, str]] = set()
 
     for step in range(1, max_steps + 1):
+        range_only = _is_range_only_schemas(schemas)
+        switch_after_range = current_stage == "range" and bool((stage_prompts or {}).get("gen"))
         # 自检通过后从 schema 里拿掉写代码工具，减少模型违规调用
         step_schemas = schemas
         if write_check_discipline and check_ok:
             step_schemas = _filter_schemas(schemas, _WRITE_CODE_TOOLS)
         if checker_write_discipline and checker_check_ok:
             step_schemas = _filter_schemas(step_schemas, _CHECKER_WRITE_TOOLS)
-        # range 已写好：不再暴露 write_range，只留 finish（若模型仍不 finish 则下一步自动结束）
-        if range_only and range_done:
-            step_schemas = _filter_schemas(step_schemas, {"write_range"})
+        allowed = _schema_tool_names(step_schemas)
 
         try:
             consume_coding_call()
-            actions = llm.chat(messages, step_schemas)
+            with call_chain.span("agent.model", step=step) as model_call:
+                actions = llm.chat(messages, step_schemas)
+                model_call.set_attribute("tool_calls", len(actions))
         except (llm.TokenBudgetExceeded, CodingBudgetExceeded) as e:
             if verbose:
                 print(f"[step {step}] token budget exceeded: {e}")
@@ -278,16 +341,6 @@ def run(
         # LLM 没调任何工具：发 nudge 提醒它调工具，而不是直接 finish。
         # 这避免了「LLM 解释思路 → Agent 立刻终止 → 没产出 gen」的常见失败模式。
         if not actions:
-            if range_only and range_done:
-                if verbose:
-                    print(f"[step {step}] range already written; auto-finish (no tool call)")
-                if on_event:
-                    on_event(step, "finish", {"auto": True, "reason": "range_written"}, "已写出 range.json")
-                agent_trace.log_event(
-                    step=step, tool="finish", result="OK",
-                    extra={"auto": True, "reason": "range_written"},
-                )
-                return "已写出 range.json（write_range 成功后自动结束）"
             nudge_count += 1
             if nudge_count > max_nudges:
                 if verbose:
@@ -304,12 +357,10 @@ def run(
                     "不要再改写 gen/validator，也不要只输出文字。"
                 )
             else:
-                nudge_msg = (
-                    "你上一条回复没有调用任何工具。任务还没完成——"
-                    "请直接调用工具（write_range / write_gen / write_validate / run_self_check 等）来执行，"
-                    "不要只输出文字解释。如果是想看已有文件，调 read_file；"
-                    "如果任务已完成（且 run_self_check 已 OK），调 finish。"
-                )
+                names = "、".join(sorted(allowed)) or "无"
+                nudge_msg = f"上一条回复没有调用工具。本轮开放的工具为 {names}，请按当前阶段要求继续。"
+                if "finish" in allowed:
+                    nudge_msg += "需要结束时请单独调用 finish。"
             messages.append({"role": "user", "content": nudge_msg})
             if verbose:
                 print(f"[step {step}] nudge #{nudge_count}（LLM 没调工具）")
@@ -324,153 +375,136 @@ def run(
         # LLM 调了工具，重置 nudge 计数
         nudge_count = 0
 
-        # 如果一轮里出现 write_gen / write_validate / write_checker / use_builtin_checker，并行编译以节省时间
-        results = [None] * len(actions)
-        writer_indices = {}
-        # checker / range：同一步若出现多次写入，只执行第一次
-        checker_write_seen = False
-        range_write_seen = False
+        rejected = [None] * len(actions)
+        fingerprints = [None] * len(actions)
+        effective_args = [None] * len(actions)
+        replay = [False] * len(actions)
         for idx, act in enumerate(actions):
-            # 门禁：自检通过后禁止写代码（即使模型仍塞了 write_*）
-            if write_check_discipline and check_ok and act.name in _WRITE_CODE_TOOLS:
-                results[idx] = (
-                    "ERROR: 快速自检已通过，禁止继续改写 gen/validator。"
-                    "请调用 finish(summary) 结束本阶段。"
-                )
-                continue
-            if checker_write_discipline and checker_check_ok and act.name in _CHECKER_WRITE_TOOLS:
-                results[idx] = (
-                    "ERROR: checker 自检已通过，禁止继续 write_checker。"
-                    "请调用 finish(summary) 结束本阶段。"
-                )
-                continue
-            if (
-                checker_write_discipline
-                and act.name == "write_checker"
-                and checker_write_seen
-            ):
-                results[idx] = (
-                    "ERROR: 本步已有一次 write_checker，禁止同轮连写。"
-                    "请先 run_checker_self_check()；失败后再写下一轮。"
-                )
-                continue
-            if act.name == "write_checker":
-                checker_write_seen = True
-            if (
-                range_only
-                and act.name == "write_range"
-                and range_write_seen
-            ):
-                results[idx] = (
-                    "ERROR: 本步已有一次 write_range，禁止同轮连写。"
-                    "若本次/上一调用返回 ERROR（缺 content / JSON 非法 / 校验失败），"
-                    "请在下一轮再 write_range 整份修正；成功后系统会自动结束。"
-                )
-                continue
-            if act.name == "write_range":
-                range_write_seen = True
-            if range_only and range_done and act.name == "write_range":
-                results[idx] = (
-                    "ERROR: range.json 已写好，禁止再次 write_range。"
-                    "请调用 finish(summary) 结束本阶段。"
-                )
-                continue
-            if act.name in ("write_gen", "write_validate", "write_checker", "use_builtin_checker"):
-                writer_indices[act.name] = idx
-        parallel_writers = [name for name in ("write_gen", "write_validate", "write_checker", "use_builtin_checker")
-                            if name in writer_indices]
-        if len(parallel_writers) > 1:
-            if verbose:
-                print(f"[step {step}] parallel compile {', '.join(parallel_writers)}")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(parallel_writers)) as executor:
-                futures = {
-                    name: executor.submit(
-                        tools.dispatch, actions[writer_indices[name]].name, actions[writer_indices[name]].args
-                    )
-                    for name in parallel_writers
-                }
-                for name, fut in futures.items():
-                    results[writer_indices[name]] = fut.result()
+            if not isinstance(act.args, dict) or act.args.get("_args_parse_failed"):
+                rejected[idx] = "ERROR: 工具参数未能完整解析为 JSON 对象，本次未执行；请重新提交完整参数。"
+            elif act.name not in allowed:
+                rejected[idx] = f"ERROR: 本轮未开放工具 {act.name}，禁止调用。请使用当前工具列表。"
+            else:
+                clean, rejected[idx] = tools.validate_tool_args(act.name, act.args)
+                if rejected[idx] is not None:
+                    continue
+                if act.name == "write_file":
+                    try:
+                        writer = delegated_writer(clean["path"])
+                    except (OSError, ValueError, RuntimeError):
+                        rejected[idx] = "ERROR: 只能写入当前工作目录内的普通文件。"
+                        continue
+                    if writer:
+                        if writer not in allowed or tool_limits and "write_file" in tool_limits:
+                            rejected[idx] = "ERROR: 该文件需使用本阶段开放的专用写入工具。"
+                            continue
+                        # Charge the actual writer and apply its stage gates and replay checks.
+                        act = llm.Action(writer, {"content": clean["content"]}, act.tool_call_id)
+                        actions[idx] = act
+                        clean = act.args
+                effective_args[idx] = manual_check_args if act.name == "run_self_check" else clean
+                if act.name in _MUTATING_TOOLS:
+                    fingerprint, _ = agent_trace.tool_input_digest(act.name, effective_args[idx])
+                    fingerprints[idx] = fingerprint
+                    if act.tool_call_id and (act.tool_call_id, fingerprint) in executed_requests:
+                        replay[idx] = True
+                        rejected[idx] = "ERROR: 此调用已经执行，请根据原工具结果决定下一步。"
+
+        # Cold builds have separate outputs. During repairs the writer removes its old
+        # executable; its peer must not observe that temporary state in the idle gate.
+        pair = {"write_gen", "write_validate"}
+        results = [None] * len(actions)
+        tool_ids = [None] * len(actions)
+        if (len(actions) == 2 and {act.name for act in actions} == pair
+                and not any(rejected) and not pair.intersection(tool_limits or {})
+                and not any((tools._wd() / _exe(name)).is_file() for name in ("gen", "validator"))):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(call_chain.capture(_call_tool), act.name, effective_args[idx], step)
+                           for idx, act in enumerate(actions)]
+                for idx, future in enumerate(futures):
+                    results[idx], tool_ids[idx] = future.result()
+        writes_seen = set()
+        dispatched_this_step = set()
 
         range_written_ok = False
         had_successful_write = False
         had_self_check = False
         had_successful_checker_write = False
+        checker_write_charged = False
         had_checker_self_check = False
         # 本步 write_gen / write_validate 已失败时，precheck 禁止用同一份坏源码重编
         skip_recompile: set[str] = set()
 
         for idx, act in enumerate(actions):
-            # 工具调用次数限制：超限时直接返回错误，不执行工具
-            # 门禁预拒（results 已是 ERROR）不计入次数，避免同轮连写误耗额度
-            pre_set = results[idx]
-            is_pre_reject = (
-                isinstance(pre_set, str)
-                and pre_set.startswith("ERROR:")
-                and (
-                    "禁止继续" in pre_set
-                    or "禁止同轮连写" in pre_set
-                    or "禁止再次 write_range" in pre_set
-                )
-            )
-            if tool_limits and act.name in tool_limits and not is_pre_reject:
+            error = rejected[idx]
+            if error is None and write_check_discipline and check_ok and act.name in _WRITE_CODE_TOOLS:
+                error = "ERROR: 快速自检已通过，禁止继续改写。请单独调用 finish。"
+            if error is None and checker_write_discipline and checker_check_ok and act.name in _CHECKER_WRITE_TOOLS:
+                error = "ERROR: checker 自检已通过，禁止继续改写或安装 checker。请单独调用 finish。"
+            if error is None and (act.name == "write_range" and range_only
+                                  or act.name == "write_checker" and checker_write_discipline):
+                if act.name in writes_seen:
+                    error = f"ERROR: 本步已有一次 {act.name}，禁止同轮连写。请查看工具结果后再决定。"
+                writes_seen.add(act.name)
+            fingerprint = fingerprints[idx]
+            if fingerprint is not None and fingerprint in dispatched_this_step:
+                replay[idx] = True
+                if error is None:
+                    error = "ERROR: 同一步重复提交了相同调用，已经执行一次。"
+            if error is None and tool_limits and act.name in tool_limits:
                 limit = tool_limits[act.name]
                 if tool_counts[act.name] >= limit:
-                    if act.name == "write_checker":
-                        limit_msg = (
-                            f"ERROR: write_checker 已超过调用次数限制"
-                            f"（最多 {limit} 次编译成功写入）。"
-                            "编译失败不计入次数；请 run_checker_self_check()；"
-                            "若已自检则 finish(summary)。禁止继续空转改写。"
-                        )
-                    else:
-                        limit_msg = (
-                            f"ERROR: 工具 {act.name} 已超过调用次数限制（最多 {limit} 次）。"
-                            "请改用其他工具或调用 finish(summary) 结束本阶段。"
-                        )
-                    results[idx] = limit_msg
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": act.tool_call_id,
-                        "content": limit_msg,
-                    })
-                    if verbose:
-                        print(f"[step {step}] {act.name} blocked (limit {limit})")
-                    if on_event:
-                        on_event(step, act.name, dict(act.args), _preview(limit_msg))
-                    continue
-                tool_counts[act.name] += 1
+                    error = f"ERROR: {act.name} 已达调用次数限制（{limit}），本次未执行。"
+                else:
+                    tool_counts[act.name] += 1
 
             if verbose:
-                print(f"[step {step}] {act.name} {act.args}")
+                print(f"[step {step}] {act.name} (args_size={agent_trace.args_size(act.args)})")
 
-            if act.name == "finish":
+            if error is None and fingerprint is not None:
+                dispatched_this_step.add(fingerprint)
+                if act.tool_call_id:
+                    executed_requests.add((act.tool_call_id, fingerprint))
+
+            if error is None and act.name == "finish":
                 summary = act.args.get("summary", "done")
-                if verbose:
-                    print(f"[done] {summary}")
-                agent_trace.log_event(
-                    step=step,
-                    tool="finish",
-                    result="OK",
-                    args_size=agent_trace.args_size(act.args),
-                )
-                return summary
+                failure = is_failure_summary(summary)
+                reuse_range = not failure and switch_after_range
+                if len(actions) != 1:
+                    error = "ERROR: finish 必须单独调用，请先查看本轮其他工具的结果。"
+                elif not isinstance(summary, str):
+                    error = "ERROR: finish 的 summary 必须是字符串。"
+                elif not failure and (range_only or current_stage == "range") and not _valid_range_on_disk():
+                    error = "ERROR: 缺少有效的 range.json，请先调用 write_range 写出合法方案。"
+                elif not failure and not reuse_range and ((write_check_discipline and not check_ok)
+                                                          or (checker_write_discipline and not checker_check_ok)):
+                    check_name = "run_self_check" if write_check_discipline and not check_ok else "run_checker_self_check"
+                    error = f"ERROR: 尚未通过 {check_name}，请先完成自检；无法继续时用「失败：具体原因」结束。"
+                else:
+                    result = "OK: 已复用 range.json，继续下一阶段。" if reuse_range else summary
+                    with call_chain.span("agent.tool", tool="finish", step=step, auto=False) as finish:
+                        agent_trace.audit_tool("started", "finish", step, arguments=effective_args[idx])
+                        if failure:
+                            finish.set_status_error()
+                        agent_trace.audit_tool("finished", "finish", step, status="error" if failure else "ok", result=result)
+                        tool_ids[idx] = call_chain.current_ids()
+                    if reuse_range:
+                        range_written_ok = True
+                        results[idx] = result
+                    else:
+                        if verbose:
+                            print(f"[done] {summary}")
+                        agent_trace.log_event(step=step, tool="finish", result="ERROR: " + summary if failure else "OK",
+                                              args_size=agent_trace.args_size(act.args), extra=tool_ids[idx],
+                                              outcome="error" if failure else "ok")
+                        return summary
 
-            result = results[idx]
+            result = error if error is not None else results[idx]
             if result is None:
-                # 同一步里若已成功写过 range，后续 write_range 直接拒掉
-                if range_only and range_done and act.name == "write_range":
-                    result = (
-                        "ERROR: range.json 已写好，禁止再次 write_range。"
-                        "请调用 finish(summary) 结束本阶段。"
-                    )
-                # 强制快速自检：Agent 主动调 run_self_check 时注入 fast_mode
-                elif act.name == "run_self_check":
-                    args = dict(act.args or {})
-                    if self_check_fast or write_check_discipline:
-                        args["fast_mode"] = True
-                    args.update(_sc_args)
-                    result = tools.dispatch(act.name, args)
+                if act.name == "run_self_check":
+                    # The public tool has no model-controlled scope or tier options.
+                    args = effective_args[idx]
+                    result, tool_ids[idx] = _call_tool(act.name, args, step, function=tools.run_self_check if args else None)
                 elif act.name == "read_file":
                     path = str((act.args or {}).get("path") or "")
                     key = _norm_read_path(path)
@@ -479,25 +513,33 @@ def run(
                             f"ERROR: 本阶段已读过 {path}，内容已在上文工具结果中。"
                             "禁止重复 read_file。请直接 write_gen / write_validate / finish。"
                         )
+                        error = result
                     else:
-                        result = tools.dispatch(act.name, act.args)
-                        if key and isinstance(result, str) and not result.startswith("ERROR"):
-                            read_paths_ok.add(key)
+                        result, tool_ids[idx] = _call_tool(act.name, effective_args[idx], step)
                 else:
-                    result = tools.dispatch(act.name, act.args)
-                results[idx] = result
+                    result, tool_ids[idx] = _call_tool(act.name, effective_args[idx], step)
+            if error is not None:
+                tool = act.name if act.name in _KNOWN_TOOLS else "other"
+                with call_chain.span("agent.tool_rejected", tool=tool, step=step) as rejected_call:
+                    rejected_call.set_status_error()
+                    tool_ids[idx] = call_chain.current_ids()
+                    agent_trace.audit_tool("rejected", tool, step, arguments=effective_args[idx], result=error,
+                                           status="duplicate" if replay[idx] else "denied")
+            results[idx] = result
 
             result_for_llm = _truncate_for_messages(act.name, result)
 
             if verbose:
                 print(f"        -> {_preview(result)}")
             if on_event:
-                on_event(step, act.name, dict(act.args), _preview(result))
+                on_event(step, act.name, dict(act.args) if isinstance(act.args, dict) else {}, _preview(result))
             agent_trace.log_event(
                 step=step,
-                tool=act.name,
-                result=result if isinstance(result, str) else str(result),
+                tool=act.name if act.name in _KNOWN_TOOLS else "other",
+                result=result,
+                outcome="rejected" if error else "error" if _tool_failed(result) else "ok",
                 args_size=agent_trace.args_size(act.args),
+                extra=tool_ids[idx],
             )
 
             # 把工具结果作为 tool 消息塞回上下文
@@ -507,21 +549,28 @@ def run(
                 "tool_call_id": act.tool_call_id,
                 "content": result_for_llm,
             })
+            if error is not None:
+                continue  # Rejected calls neither consume a write nor change verification state.
 
             # 同一步并行多次读同一文件：第一次成功后登记，后续拒掉
-            if act.name == "read_file" and isinstance(result, str) and not result.startswith("ERROR"):
+            if act.name == "read_file" and not _tool_failed(result):
                 key = _norm_read_path(str((act.args or {}).get("path") or ""))
                 if key:
                     read_paths_ok.add(key)
 
-            if act.name == "write_range" and not str(result_for_llm).startswith("ERROR"):
+            if act.name == "write_range" and str(result).startswith("OK"):
                 range_written_ok = True
-                range_done = True
 
             if act.name in _WRITE_CODE_TOOLS and isinstance(result, str) and result.startswith("OK"):
                 had_successful_write = True
-            elif act.name == "write_checker" and isinstance(result, str) and result.startswith("OK"):
+                had_self_check = False  # A preceding check did not cover this write.
+            elif act.name in {"write_checker", "use_builtin_checker"} and isinstance(result, str) and result.startswith("OK"):
                 had_successful_checker_write = True
+                had_checker_self_check = False
+                checker_write_charged = act.name == "write_checker"
+            elif act.name == "use_checker_template" and isinstance(result, str) and result.startswith("OK"):
+                # A template is a placeholder and needs a subsequent successful write.
+                had_successful_checker_write = False
             elif act.name == "write_checker" and isinstance(result, str) and result.startswith("ERROR"):
                 # 编译失败 / 摘要拒写：不计入 write_checker 成功额度，便于修编译
                 if tool_limits and "write_checker" in tool_counts:
@@ -558,7 +607,7 @@ def run(
                     checker_check_ok = False
 
         # range-only：本步 write_range 已成功 → 立即结束，杜绝反复改写空转
-        if range_only and range_written_ok:
+        if range_only and range_written_ok and not switch_after_range:
             if verbose:
                 print(f"[step {step}] write_range OK; auto-finish (range-only)")
             if on_event:
@@ -573,13 +622,13 @@ def run(
         failed_content_tools = list(dict.fromkeys(
             act.name
             for i, act in enumerate(actions)
-            if act.name in _WRITE_CODE_TOOLS | _CHECKER_WRITE_TOOLS | {"write_range"}
+            if act.name in allowed and act.name in _WRITE_CODE_TOOLS | {"write_checker", "write_range"}
             and isinstance(results[i], str)
             and results[i].startswith("ERROR")
             and any(marker in results[i] for marker in (
                 "缺少必填参数 content", "参数不完整", "参数疑似截断",
                 "JSON 解析失败", "不是合法 JSON", "range.json 校验失败",
-                "来自截断 JSON 恢复",
+                "来自截断 JSON 恢复", "未能完整解析为 JSON 对象",
             ))
         ))
         if failed_content_tools:
@@ -644,10 +693,8 @@ def run(
                     )
                 else:
                     # 按磁盘产物点名：避免「补齐 write_gen/validate」被理解成再刷已成功侧
-                    from agent.tools.context import _exe, _wd
-
-                    gen_ok = (_wd() / _exe("gen")).is_file()
-                    val_ok = (_wd() / _exe("validator")).is_file()
+                    gen_ok = (tools._wd() / _exe("gen")).is_file()
+                    val_ok = (tools._wd() / _exe("validator")).is_file()
                     if gen_ok and not val_ok:
                         follow = (
                             "【系统自检前置检查未通过】尚未自动跑 run_self_check。\n"
@@ -683,7 +730,7 @@ def run(
                         f"after successful write ({prep_msg})"
                     )
                 auto_kwargs = {"fast_mode": True, **_sc_args}
-                auto_result = tools.run_self_check(**auto_kwargs)
+                auto_result, _ = _call_tool("run_self_check", auto_kwargs, step, function=tools.run_self_check, automatic=True)
                 # 失败时保留足够长的 FAIL 行供日志复盘（成功仍短预览）
                 if isinstance(auto_result, str) and auto_result.startswith("ERROR"):
                     auto_preview = auto_result if len(auto_result) <= 4000 else (
@@ -737,7 +784,7 @@ def run(
         ):
             if verbose:
                 print(f"[step {step}] auto run_checker_self_check after write_checker")
-            auto_result = tools.run_checker_self_check()
+            auto_result, _ = _call_tool("run_checker_self_check", {}, step, function=tools.run_checker_self_check, automatic=True)
             if isinstance(auto_result, str) and auto_result.startswith("ERROR"):
                 auto_preview = auto_result if len(auto_result) <= 4000 else (
                     auto_result[:3200] + f"\n...[{len(auto_result)} chars]...\n" + auto_result[-600:]
@@ -761,7 +808,7 @@ def run(
             else:
                 checker_check_ok = False
                 is_system = isinstance(auto_result, str) and "[SYSTEM]" in auto_result
-                if is_system and tool_limits and "write_checker" in tool_counts:
+                if is_system and checker_write_charged and "write_checker" in tool_counts:
                     # 环境失败不计入 write 额度，退回本轮成功写入消耗的 1 次
                     tool_counts["write_checker"] = max(
                         0, tool_counts.get("write_checker", 1) - 1
@@ -772,7 +819,7 @@ def run(
                         "不是 checker 逻辑问题；本轮 write_checker 不计入次数。\n"
                         f"{_truncate_for_messages('run_checker_self_check', auto_result)}\n\n"
                         "请直接再调用 run_checker_self_check()，不要 rewrite checker。"
-                        "若仍 SYSTEM，finish 说明环境失败。"
+                        "若仍 SYSTEM，单独调用 finish，summary 以「失败：」开头说明环境原因。"
                     )
                 else:
                     follow = (

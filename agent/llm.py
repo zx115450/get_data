@@ -9,6 +9,7 @@ write_gen / write_validate 源码参数从历史里换成摘要。
 
 对 429 / 5xx / 连接超时做指数退避重试；单任务可用 LLM_MAX_TOTAL_TOKENS 限预算。
 """
+import hashlib
 import json
 import os
 import random
@@ -30,6 +31,9 @@ from openai import (
 
 from config.settings import get_settings
 from utils.runtime_paths import env_file
+
+from . import call_chain
+from .trace import get_trace_path
 
 load_dotenv(env_file())
 
@@ -291,14 +295,27 @@ def _retry_wait_seconds(attempt: int) -> float:
     return min(cap, wait + jitter)
 
 
-def _create_with_retry(create_fn, *, label: str = "chat"):
+def _create_with_retry(create_fn, *, label: str = "chat", model: str | None = None, messages: list | None = None):
     """对瞬时失败做有限次指数退避重试。"""
     s = get_settings()
     max_retries = max(0, int(s.llm_retry_max))
     last_exc: BaseException | None = None
+    operation = label if label in ("chat", "chat_text", "embed") else "other"
+    provenance = {}
+    if get_trace_path() is not None:
+        # A compatible gateway's model field may contain private routing IDs or a URL.
+        if isinstance(model, str) and model:
+            provenance["model_sha256"] = hashlib.sha256(model.encode("utf-8", errors="surrogatepass")).hexdigest()
+        systems = [msg.get("content") for msg in messages or [] if msg.get("role") == "system"]
+        if systems and all(isinstance(value, str) for value in systems):
+            # A single system message uses the same byte signature as the Web workers.
+            data = (systems[0].encode("utf-8", errors="surrogatepass") if len(systems) == 1 else
+                    b"system-list\0" + json.dumps(systems, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+            provenance["prompt_revision"] = hashlib.sha256(data).hexdigest()
     for attempt in range(max_retries + 1):
         try:
-            return create_fn()
+            with call_chain.span("llm.request", operation=operation, attempt=attempt + 1, **provenance):
+                return create_fn()
         except Exception as e:
             last_exc = e
             err = str(e)
@@ -368,27 +385,21 @@ def _truncate(s: str, limit: int) -> str:
     return f"{s[:head]}\n...[{len(s)} chars truncated]...\n{s[-tail:]}"
 
 
-def _fold_old_steps(messages: list[dict]) -> list[dict]:
-    """把早期成功/不关键的 tool 交互折叠成一行，保留最近轮次的完整消息。"""
-    # 只保留 system + 最近 user；中间步数超过阈值则折叠为摘要
-    # 简化：扫描非系统/非最近 user 的 tool 消息，如果长度大且不含 ERROR，可只留一行
-    result = []
-    for msg in messages:
-        role = msg.get("role")
-        if role == "system":
-            result.append(msg)
-            continue
-        if role == "user":
-            result.append(msg)
-            continue
-        # tool 消息：如果内容超长且无错误，只保留一行
-        if role == "tool":
-            c = msg.get("content") or ""
-            if len(c) > 600 and not any(k in c for k in ("ERROR", "FAIL", "MUST_FIX", "必须修")):
-                msg = dict(msg)
-                msg["content"] = f"[step result] {len(c)} chars (success/non-error, folded)"
-        result.append(msg)
-    return result
+def _is_tool_diagnostic(content: str) -> bool:
+    lowered = content.lower()
+    return any(marker in lowered for marker in ("error", "fail", "must_fix", "必须修"))
+
+
+def _fold_old_steps(messages: list[dict]) -> None:
+    """按 assistant 工具调用轮计数，同一轮的全部结果具有相同保留期限。"""
+    newer_turns = 0
+    for msg in reversed(messages):
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            newer_turns += 1
+        elif msg.get("role") == "tool" and newer_turns >= _HISTORY_FOLD_AFTER_STEPS:
+            content = msg.get("content") or ""
+            if len(content) > 600 and not _is_tool_diagnostic(content):
+                msg["content"] = f"[step result] {len(content)} chars (success/non-error, folded)"
 
 
 def compact_messages(messages: list[dict]) -> list[dict]:
@@ -407,7 +418,7 @@ def compact_messages(messages: list[dict]) -> list[dict]:
     # 注：这里对步数做轻量折叠，不删除；后续错误信息仍保留
     tool_count = sum(1 for m in messages if m.get("role") == "tool")
     if tool_count > _HISTORY_FOLD_AFTER_STEPS * 2:
-        messages = _fold_old_steps(messages)
+        _fold_old_steps(messages)
 
     # 2. 处理 assistant tool_calls：源码参数 stub + input_text 截断
     for msg in messages:
@@ -422,15 +433,18 @@ def compact_messages(messages: list[dict]) -> list[dict]:
             name = fn.get("name") or ""
             raw_args = fn.get("arguments") or "{}"
             try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except (ValueError, RecursionError):
+                args = None
+            if not isinstance(args, dict):
+                # Keep the original call paired with its tool error for the next round.
                 new_tcs.append(tc)
                 continue
 
             changed = False
             if name in _WRITE_TOOLS and "content" in args:
                 content = args.get("content") or ""
-                if len(content) > _WRITE_ARG_CONTENT_LIMIT:
+                if isinstance(content, str) and len(content) > _WRITE_ARG_CONTENT_LIMIT:
                     path_hint = {
                         "write_gen": "gen.cpp",
                         "write_validate": "validator.cpp",
@@ -449,7 +463,7 @@ def compact_messages(messages: list[dict]) -> list[dict]:
                     changed = True
             if name in _INPUT_TOOLS and "input_text" in args:
                 t = args.get("input_text") or ""
-                if len(t) > _INPUT_TEXT_LIMIT:
+                if isinstance(t, str) and len(t) > _INPUT_TEXT_LIMIT:
                     args["input_text"] = _truncate(t, _INPUT_TEXT_LIMIT)
                     changed = True
             if changed:
@@ -475,6 +489,9 @@ def compact_messages(messages: list[dict]) -> list[dict]:
         tc_id = msg.get("tool_call_id")
         name = tc_id_to_name.get(tc_id, "") if tc_id else ""
         limit = _TOOL_RESULT_LIMITS.get(name, _DEFAULT_TOOL_RESULT_LIMIT)
+        if limit == 0 and _is_tool_diagnostic(c):
+            # Failed writes may carry the actionable compiler diagnostic after the first line.
+            limit = _DEFAULT_TOOL_RESULT_LIMIT
         if limit > 0 and len(c) > limit:
             msg["content"] = _truncate(c, limit)
         elif limit == 0:
@@ -498,14 +515,15 @@ def chat(messages: list[dict], tool_schemas: list[dict]) -> list[Action]:
     可能返回多个（一次可调多个工具），也可能没有动作（纯文本回复）。
     """
     _check_token_budget()
-    compact_messages(messages)
 
     create_kwargs: dict[str, Any] = {
         "model": _model(),
-        "messages": messages,
-        "tools": tool_schemas,
-        "tool_choice": "auto",
+        # Compaction changes tool content and replaces argument dictionaries. Keep
+        # the canonical call/result history for subsequent rounds and retries.
+        "messages": compact_messages([msg.copy() for msg in messages]),
     }
+    if tool_schemas:
+        create_kwargs.update(tools=tool_schemas, tool_choice="auto")
     mt = _max_tokens()
     if mt is not None:
         create_kwargs["max_tokens"] = mt
@@ -513,7 +531,7 @@ def chat(messages: list[dict], tool_schemas: list[dict]) -> list[Action]:
     client = _chat_client()
     resp = _create_with_retry(
         lambda: client.chat.completions.create(**create_kwargs),
-        label="chat",
+        label="chat", model=create_kwargs["model"], messages=create_kwargs["messages"],
     )
 
     _current_usage().add_chat(getattr(resp, "usage", None))
@@ -598,24 +616,23 @@ def _recover_content_from_truncated_json(raw: str) -> str | None:
     return text if text.strip() else None
 
 
+def _invalid_json_constant(value: str):
+    raise ValueError(f"{value} is not a JSON number")
+
+
 def parse_tool_arguments(raw: str) -> dict:
-    """解析 tool_call.arguments；JSON 截断/别名时尽量恢复 content，避免 write_gen 收到 {}。"""
-    s = (raw or "").strip()
-    if not s:
-        return {}
+    """Only a complete JSON object can be dispatched. Recovery is diagnostic only."""
+    s = raw.strip() if isinstance(raw, str) else ""
+    failure = {"_args_parse_failed": True, "_raw_args_preview": s[:200]}
     try:
-        obj = json.loads(s)
-        if isinstance(obj, dict):
-            return obj
-        if isinstance(obj, str):
-            return {"content": obj}
-        return {"content": json.dumps(obj, ensure_ascii=False)}
-    except json.JSONDecodeError:
+        obj = json.loads(s, parse_constant=_invalid_json_constant)
+        return obj if isinstance(obj, dict) else failure
+    except (ValueError, RecursionError):
         pass
 
     recovered = _recover_content_from_truncated_json(s)
     if recovered is not None:
-        args: dict[str, Any] = {"content": recovered, "_args_recovered": True}
+        args: dict[str, Any] = {**failure, "content": recovered, "_args_recovered": True}
         # 顺带抠 scheme_id / path 等短字段
         for key in ("scheme_id", "path", "summary", "name"):
             km = re.search(rf'"{key}"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', s)
@@ -628,19 +645,18 @@ def parse_tool_arguments(raw: str) -> dict:
 
     # 模型有时直接把源码当 arguments（无 JSON 包装）
     if any(k in s for k in ("#include", "registerGen", "registerValidation", "registerTestlibCmd")):
-        return {"content": s, "_args_recovered": True}
+        return {**failure, "content": s, "_args_recovered": True}
 
     # 最后尝试：单引号 JSON / 尾逗号
     try:
         fixed = s.replace("'", '"')
         fixed = re.sub(r",\s*}", "}", fixed)
-        obj = json.loads(fixed)
+        obj = json.loads(fixed, parse_constant=_invalid_json_constant)
         if isinstance(obj, dict):
-            obj["_args_recovered"] = True
-            return obj
-    except json.JSONDecodeError:
+            return {**obj, **failure, "_args_recovered": True}
+    except (ValueError, RecursionError):
         pass
-    return {"_args_parse_failed": True, "_raw_args_preview": s[:200]}
+    return failure
 
 
 def chat_text(system: str, user: str, temperature: float = 0.3) -> str:
@@ -660,7 +676,7 @@ def chat_text(system: str, user: str, temperature: float = 0.3) -> str:
     client = _chat_client()
     resp = _create_with_retry(
         lambda: client.chat.completions.create(**create_kwargs),
-        label="chat_text",
+        label="chat_text", model=create_kwargs["model"], messages=create_kwargs["messages"],
     )
     _current_usage().add_chat(getattr(resp, "usage", None))
     _notify_usage()
@@ -683,7 +699,7 @@ def embed_text(text: str) -> list[float]:
     try:
         resp = _create_with_retry(
             lambda: client.embeddings.create(model=model, input=text),
-            label="embed",
+            label="embed", model=model,
         )
     except Exception as e:
         err = str(e)

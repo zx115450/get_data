@@ -4,6 +4,8 @@
 
 入口：`runners/job.py` → `run_job` → `_run_job_impl`。编排逻辑以 `runners/` 为准。
 
+查看一项任务实际走过的阶段、模型重试和工具耗时，可读取它的本地调用链。[OpenTelemetry 调用链使用说明](2026-11-27-OpenTelemetry调用链.md)
+
 在 Cursor / VS Code 中打开本文件即可预览下方 Mermaid 流程图（与分层架构图同风格：入口 → 调度 → 核心 Agent → 结果策略 → 产物）。
 
 ---

@@ -16,22 +16,34 @@ from .context import (
     _wd,
     get_context,
 )
+from .run import RawToolOutput
 
 # ---- 通用工具 ----
+_DELEGATED_WRITERS = {
+    "gen.cpp": "write_gen", "gen.py": "write_gen",
+    "gen_special.cpp": "write_special_gen", "check_special.cpp": "write_special_check",
+    "validator.cpp": "write_validate", "validate.py": "write_validate",
+    "checker.cpp": "write_checker", "range.json": "write_range",
+}
+
+
+def delegated_writer(path: str) -> str | None:
+    return _DELEGATED_WRITERS.get(_resolve(path).name.lower())
+
+
 def write_file(path: str, content: str) -> str:
     """把 content 写入 job 目录下的 path。gen/validator/range 请改用专用工具。"""
-    name = Path(path).name.lower()
-    if name in ("gen.cpp", "gen.py"):
-        return write_gen(content)
-    if name == "gen_special.cpp":
-        return write_special_gen(content)
-    if name == "check_special.cpp":
-        return write_special_check(content)
-    if name in ("validator.cpp", "validate.py"):
-        return write_validate(content)
-    if name == "range.json":
-        return write_range(content)
-    p = _resolve(path)
+    try:
+        p = _resolve(path)
+    except (OSError, ValueError, RuntimeError):
+        return "ERROR: 只能写入当前工作目录内的普通文件。"
+    if p.exists() and not p.is_file():
+        return "ERROR: 写入目标必须是普通文件。"
+    writer = _DELEGATED_WRITERS.get(p.name.lower())
+    if writer:
+        from .schema import FUNCTIONS
+
+        return FUNCTIONS[writer](content=content)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     return f"OK: wrote {len(content)} chars to {p}"
@@ -51,22 +63,25 @@ def read_file(path: str, full: bool = False) -> str:
     源码类文件（.cpp/.h/.py 等）给更大阈值（30k），避免修复时看不到中间分支；
     full=True 时完全旁路截断（磁盘始终是完整文件，只是喂回 LLM 时截）。
     """
-    p = _resolve(path)
-    if not p.exists():
+    try:
+        p = _resolve(path)
+    except (OSError, ValueError, RuntimeError):
+        return "ERROR: 只能读取当前工作目录内的普通文件。"
+    if not p.is_file():
         return f"ERROR: {path} not found (resolved: {p})"
     text = p.read_text(encoding="utf-8")
     if full:
-        return text
+        return RawToolOutput(text)
     suffix = p.suffix.lower()
     limit = _SOURCE_READ_LIMIT if suffix in _SOURCE_SUFFIXES else _DEFAULT_READ_LIMIT
     if len(text) <= limit:
-        return text
+        return RawToolOutput(text)
     # 源码：头多留（含 #include/全局/opt 注册），尾留 main 结尾；其它文件对半
     if suffix in _SOURCE_SUFFIXES:
         head, tail = int(limit * 0.55), int(limit * 0.40)
     else:
         head, tail = limit // 2, limit // 2
-    return (
+    return RawToolOutput(
         text[:head]
         + f"\n\n/* ... file has {len(text)} chars, middle omitted; "
         f"call read_file(path, full=True) to see all ... */\n\n"
@@ -86,14 +101,15 @@ def write_range(content: str) -> str:
         data = json.loads(content)
     except json.JSONDecodeError as e:
         return f"ERROR: range.json 不是合法 JSON: {e}"
-    if isinstance(data, dict):
-        from pipeline.gen_data import normalize_range_json, validate_range_json
-        data = normalize_range_json(dict(data))
-        errs = validate_range_json(data)
-        if errs:
-            return "ERROR: range.json 校验失败:\n- " + "\n- ".join(errs)
-        content = json.dumps(data, ensure_ascii=False, indent=2)
-    p = _wd() / "range.json"
+    if not isinstance(data, dict):
+        return "ERROR: range.json 顶层必须是包含 count、constraints 和 edge_cases 的 JSON 对象"
+    from pipeline.gen_data import normalize_range_json, validate_range_json
+    data = normalize_range_json(data)
+    errs = validate_range_json(data)
+    if errs:
+        return "ERROR: range.json 校验失败:\n- " + "\n- ".join(errs)
+    content = json.dumps(data, ensure_ascii=False, indent=2)
+    p = _resolve("range.json")
     p.write_text(content, encoding="utf-8")
     return f"OK: wrote range.json ({len(content)} chars)"
 
@@ -308,6 +324,16 @@ def _pair_artifact_idle_gate(writing: str) -> str | None:
     return None
 
 
+def _can_reuse_binary(executable: Path, source: Path, content: str, last_hash: str, new_hash: str) -> bool:
+    # Snapshot restoration can replace both files while the JobContext still holds the old hash.
+    if new_hash != last_hash or not executable.is_file():
+        return False
+    try:
+        return source.read_text(encoding="utf-8") == content
+    except (OSError, UnicodeError):
+        return False
+
+
 def write_gen(content: str) -> str:
     """把生成器 C++ 源码写到 work_dir/gen.cpp，用 -I sandbox 编译成 gen(.exe)。"""
     ctx = get_context()
@@ -335,14 +361,12 @@ def write_gen(content: str) -> str:
     # 其余缺失 registerGen / 错误 API 仍由编译器报错。
     h = _content_hash(content)
     exe_path = ctx.work_dir / _exe("gen")
-    if h == ctx.last_gen_hash and exe_path.exists():
-        (ctx.work_dir / "gen.cpp").write_text(content, encoding="utf-8")
+    if _can_reuse_binary(exe_path, ctx.work_dir / "gen.cpp", content, ctx.last_gen_hash, h):
         return f"OK: gen unchanged (hash={h[:12]}…), skipped recompile"
 
-    (ctx.work_dir / "gen.cpp").write_text(content, encoding="utf-8")
     compile_timeout = 120 if _needs_generator(content) else 60
     rc, out, err = _compile_cpp(
-        "gen.cpp", "gen", timeout=compile_timeout, stack_bytes=DEFAULT_STACK_BYTES
+        "gen.cpp", "gen", content=content, timeout=compile_timeout, stack_bytes=DEFAULT_STACK_BYTES
     )
     if rc != 0:
         return _compile_err("gen.cpp", rc, out, err)
@@ -365,15 +389,14 @@ def write_special_gen(content: str) -> str:
     # 其余缺失 registerGen / 错误 API 仍由编译器报错。
     h = _content_hash(content)
     exe_path = ctx.work_dir / _exe("gen_special")
-    if h == ctx.last_special_gen_hash and exe_path.exists():
-        (ctx.work_dir / "gen_special.cpp").write_text(content, encoding="utf-8")
+    if _can_reuse_binary(exe_path, ctx.work_dir / "gen_special.cpp", content, ctx.last_special_gen_hash, h):
         return f"OK: gen_special unchanged (hash={h[:12]}…), skipped recompile"
 
-    (ctx.work_dir / "gen_special.cpp").write_text(content, encoding="utf-8")
     compile_timeout = 120 if _needs_generator(content) else 60
     rc, out, err = _compile_cpp(
         "gen_special.cpp",
         "gen_special",
+        content=content,
         timeout=compile_timeout,
         stack_bytes=DEFAULT_STACK_BYTES,
     )
@@ -406,11 +429,9 @@ def write_special_check(content: str) -> str:
         return "ERROR: check_special 禁止 system/popen/fork 等进程调用"
     h = _content_hash(content)
     exe_path = ctx.work_dir / _exe("check_special")
-    if h == ctx.last_special_check_hash and exe_path.exists():
-        (ctx.work_dir / "check_special.cpp").write_text(content, encoding="utf-8")
+    if _can_reuse_binary(exe_path, ctx.work_dir / "check_special.cpp", content, ctx.last_special_check_hash, h):
         return f"OK: check_special unchanged (hash={h[:12]}…), skipped recompile"
-    (ctx.work_dir / "check_special.cpp").write_text(content, encoding="utf-8")
-    rc, out, err = _compile_cpp("check_special.cpp", "check_special", timeout=60)
+    rc, out, err = _compile_cpp("check_special.cpp", "check_special", content=content, timeout=60)
     if rc != 0:
         return _compile_err("check_special.cpp", rc, out, err)
     ctx.last_special_check_hash = h
@@ -441,13 +462,11 @@ def write_validate(content: str) -> str:
     # 其余缺失 registerValidation / 缺 readEof 由编译运行报错。
     h = _content_hash(content)
     exe_path = ctx.work_dir / _exe("validator")
-    if h == ctx.last_val_hash and exe_path.exists():
-        (ctx.work_dir / "validator.cpp").write_text(content, encoding="utf-8")
+    if _can_reuse_binary(exe_path, ctx.work_dir / "validator.cpp", content, ctx.last_val_hash, h):
         return f"OK: validator unchanged (hash={h[:12]}…), skipped recompile"
 
-    (ctx.work_dir / "validator.cpp").write_text(content, encoding="utf-8")
     rc, out, err = _compile_cpp(
-        "validator.cpp", "validator", timeout=60, stack_bytes=DEFAULT_STACK_BYTES
+        "validator.cpp", "validator", content=content, timeout=60, stack_bytes=DEFAULT_STACK_BYTES
     )
     if rc != 0:
         return _compile_err("validator.cpp", rc, out, err)

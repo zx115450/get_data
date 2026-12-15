@@ -1,0 +1,75 @@
+# 基础设施（Web 工作台依赖）
+# 国内默认走 DaoCloud 代理；可改回 docker.io/library/...
+# 用法：
+#   docker compose up -d
+#   或：podman-compose up -d
+services:
+  postgres:
+    image: docker.m.daocloud.io/library/postgres:16
+    container_name: get-data-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: get_data
+      POSTGRES_USER: get_data
+      POSTGRES_PASSWORD: get_data_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - get_data_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U get_data -d get_data"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: docker.m.daocloud.io/library/redis:7-alpine
+    container_name: get-data-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - get_data_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: docker.m.daocloud.io/library/rabbitmq:3.13-management-alpine
+    container_name: get-data-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: get_data
+      RABBITMQ_DEFAULT_PASS: get_data_pass
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - get_data_rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: docker.m.daocloud.io/minio/minio:latest
+    container_name: get-data-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: get_data
+      MINIO_ROOT_PASSWORD: get_data_pass_minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - get_data_minio:/data
+
+volumes:
+  get_data_pg:
+  get_data_redis:
+  get_data_rabbitmq:
+  get_data_minio:

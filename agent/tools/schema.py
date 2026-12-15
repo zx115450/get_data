@@ -1,4 +1,6 @@
 """工具 schema、FUNCTIONS 表与 dispatch。"""
+from copy import deepcopy
+
 from .checker import (
     run_checker,
     run_checker_self_check,
@@ -26,8 +28,20 @@ from .write import (
     write_validate,
 )
 
+
+def search_authoring_guides(query: str) -> str:
+    """Search the packaged authoring guides; the query never selects a file or a URL."""
+    from knowledge.guide_search import search_guides
+
+    passages = search_guides(query)
+    return "\n\n".join(
+        f"[指南 {p.source}/{p.anchor}@{p.revision[:12]} · {p.title}]\n{p.text}" for p in passages
+    ) or "未找到相关的内置指南段落。"
+
+
 # ---- 函数表 ----
 FUNCTIONS = {
+    "search_authoring_guides": search_authoring_guides,
     "write_file": write_file,
     "read_file": read_file,
     "finish": finish,
@@ -60,12 +74,15 @@ def _schema(name: str, description: str, props: dict, required: list[str]) -> di
                 "type": "object",
                 "properties": props,
                 "required": required,
+                "additionalProperties": False,
             },
         },
     }
 
 
 TOOL_SCHEMAS = [
+    _schema("search_authoring_guides", "检索固定内置的测试数据设计、校验和图结构指南；最多返回三个带来源和版本的段落。",
+            {"query": {"type": "string", "minLength": 1, "maxLength": 240}}, ["query"]),
     _schema(
         "write_file",
         "把文本写入工作目录下的相对路径。若 path 是 gen.cpp/validator.cpp/range.json，会自动转调 write_gen/write_validate/write_range。",
@@ -323,6 +340,19 @@ _WRITE_CONTENT_TOOLS = frozenset({
     "write_gen", "write_special_gen", "write_special_check", "write_validate",
     "write_checker", "write_range", "write_file",
 })
+_PARAMETERS = {tool["function"]["name"]: tool["function"]["parameters"] for tool in TOOL_SCHEMAS}
+_JSON_TYPES = {"string": str, "integer": int, "boolean": bool}
+
+
+def tool_contracts() -> dict:
+    """Machine-readable public schemas for the model-facing string interface."""
+    output_kinds = {"read_file": "file_text", "read_range": "file_text", "run_std": "stdout", "run_gen": "stdout",
+                    "run_checker": "checker_verdict", "finish": "summary", "search_authoring_guides": "cited_passages"}
+    return {"version": 1, "tools": [{
+        "name": spec["function"]["name"], "description": spec["function"]["description"],
+        "input_schema": deepcopy(spec["function"]["parameters"]), "output_schema": {"type": "string"},
+        "success_content": output_kinds.get(spec["function"]["name"], "status_text"),
+    } for spec in TOOL_SCHEMAS]}
 
 # 模型常把源码塞进这些键名而不是 content
 _CONTENT_ALIASES = (
@@ -347,11 +377,15 @@ def normalize_tool_args(name: str, args: dict | None) -> tuple[dict, str | None]
 
     处理：缺 content、别名、空串、参数 JSON 解析失败标记。
     """
-    raw = dict(args or {})
+    if not isinstance(args, dict):
+        return {}, "ERROR: 工具参数必须是 JSON 对象。"
+    raw = args.copy()
     # 内部标记不传给函数
     parse_failed = bool(raw.pop("_args_parse_failed", False))
     recovered = bool(raw.pop("_args_recovered", False))
-    raw_preview = raw.pop("_raw_args_preview", None)
+    raw.pop("_raw_args_preview", None)
+    if parse_failed:
+        return {}, f"ERROR: {name} 的参数 JSON 解析失败，请重新提交完整的参数对象。"
 
     if name not in _WRITE_CONTENT_TOOLS:
         return raw, None
@@ -370,11 +404,6 @@ def normalize_tool_args(name: str, args: dict | None) -> tuple[dict, str | None]
             "若上一版已在磁盘，先 read_file 读出再整份 write；"
             "禁止把 __OMITTED_SOURCE__ 摘要写回。"
         )
-        if parse_failed:
-            hint += (
-                f" 另：工具参数 JSON 解析失败（常见于 content 过长被截断），预览={raw_preview!r}。"
-                "请缩短实现后重新提交【完整】content（一次写全，勿半截）。"
-            )
         if name == "write_range":
             hint = (
                 "ERROR: write_range 缺少必填参数 content（完整 range.json 正文）。"
@@ -382,8 +411,6 @@ def normalize_tool_args(name: str, args: dict | None) -> tuple[dict, str | None]
                 '{"content":"{\\"count\\":15,\\"constraints\\":{...},\\"edge_cases\\":[...]}"}。'
                 "校验失败则按 ERROR 修正后再 write_range；每步最多一次。"
             )
-            if parse_failed:
-                hint += f" 另：参数 JSON 解析失败，预览={raw_preview!r}。"
         if name == "write_file" and not raw.get("path"):
             hint += " write_file 还需要 path。"
         return raw, hint
@@ -402,37 +429,53 @@ def normalize_tool_args(name: str, args: dict | None) -> tuple[dict, str | None]
     return raw, None
 
 
-def dispatch(name: str, args: dict) -> str:
-    """按名字执行工具，返回字符串结果（喂回 LLM）。"""
-    fn = FUNCTIONS.get(name)
-    if fn is None:
-        return f"ERROR: unknown tool {name!r}"
-    recovered = bool((args or {}).get("_args_recovered"))
+def validate_tool_args(name: str, args: dict) -> tuple[dict, str | None]:
+    """Validate the public JSON contract after accepting the historical source aliases."""
+    parameters = _PARAMETERS.get(name) if isinstance(name, str) else None
+    if parameters is None:
+        return {}, "ERROR: unknown tool"
     clean, err = normalize_tool_args(name, args)
     if err:
-        return err
+        return {}, err
     # 截断恢复的 content 几乎一定缺尾部（edge 分支 / main 结尾），禁止落盘/编译，逼下一轮整份重写
-    if recovered and name in _WRITE_CONTENT_TOOLS:
+    if args.get("_args_recovered") and name in _WRITE_CONTENT_TOOLS:
         clen = len(str(clean.get("content") or ""))
         solo = f"下一轮只调用一次 {name}（不要同轮并行其它 write），"
-        return (
+        return {}, (
             f"ERROR: {name} 的 content 来自截断 JSON 恢复（约 {clen} chars），未写入。"
             f"{solo}"
             "arguments 只含完整 content（从 #include 到 main 结尾 }）；"
             "宜短而全：少注释、少空行，务必写全全部 edge_cases 分支后再结束。"
             "禁止空调用 / 摘要 / __OMITTED_SOURCE__。"
         )
+    properties = parameters["properties"]
+    if clean.keys() - properties.keys():
+        return {}, f"ERROR: {name} 含未声明的参数。请使用该工具公开的参数。"
+    for key in parameters["required"]:
+        if key not in clean:
+            return {}, f"ERROR: {name} 缺少必填参数 {key}。"
+    for key, value in clean.items():
+        prop = properties[key]
+        kind = prop["type"]
+        if type(value) is not _JSON_TYPES[kind]:
+            return {}, f"ERROR: {name} 参数 {key} 必须是 {kind}。"
+        if ("minLength" in prop and len(value) < prop["minLength"]
+                or "maxLength" in prop and len(value) > prop["maxLength"]):
+            return {}, f"ERROR: {name} 参数 {key} 长度超出公开范围。"
+    return clean, None
+
+
+def _invoke_text_tool(name, function, args) -> str:
     try:
-        result = str(fn(**clean))
-    except TypeError as e:
-        msg = str(e)
-        if "content" in msg or "required positional" in msg:
-            return (
-                f"ERROR: {name} 参数不完整: {e}。"
-                "必须传 content=完整源码字符串；"
-                "请 read_file 后重新 write_*，不要空参数重试。"
-            )
-        return f"ERROR: bad args for {name}: {e}"
-    except Exception as e:
-        return f"ERROR: {name} raised {type(e).__name__}: {e}"
-    return result
+        result = function(**args)
+        return result if isinstance(result, str) else f"ERROR: {name} 未返回约定的文本结果。"
+    except Exception:
+        return f"ERROR: {name} 执行异常，请先核对产物。"
+
+
+def dispatch(name: str, args: dict) -> str:
+    """Execute one registered tool once. Model-facing results must be text."""
+    clean, err = validate_tool_args(name, args)
+    if err:
+        return err
+    return _invoke_text_tool(name, FUNCTIONS[name], clean)

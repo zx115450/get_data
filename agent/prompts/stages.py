@@ -133,7 +133,7 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
          禁止只写「≤K / 有限域复用」而无 pool 采样句；
          禁止「规模循环内每次全新宽域采样」（如每次新随机串 / 每次 rnd 满值域上界）；
        * 【constraints 赋值 · 硬】random 须对全部 constraints 名写显式赋值（禁止只 opt 沿用默认 0）；
-       * 声明套件内 3^k 组合都要出现；有 sum 时写清 remain 与「大 T→强制小 n」；
+       * 按分配给 random 的文件编号列出可覆盖的档位组合；有 sum 时写清 remain 与「大 T→强制小 n」；
        * 禁止「组数恒 1」「数值全程打满上界」。
    - 5. edge_cases 映射（唯一定义处 · 每个名字一行）：
        格式：`- name: 参数/构造（须满足全部 special_constraints）+ 打印输入 + API；若打满规模上界则追加「≤K复用: …」`。
@@ -181,7 +181,7 @@ PLANNER_PROMPT = """你是算法竞赛测试数据生成器设计专家。任务
        ```
        超 long long 数值时仅在第 3 行末追加半句「字符串十进制大整数」。
 6. 不要编造题面/标程没有的约束；不确定处一句话标注。
-7. 【拒收话术】第 4 节未写清各轴小中大全组合、或 random 恒组数=1、或数值全程打满、
+7. 【计划检查】第 4 节应写清实际可覆盖的档位组合与遗漏。多测题 random 恒组数=1、或数值全程打满、
    或有 sum 却无 remain 拆分、或把 type 写成 int / `type == 0` → 不合格；
    第 1 节未写明有/无规模头，或标程无规模头却允许 gen 先输出规模整数 → 不合格；
    第 6 节无规模头却写 while (!inf.eof()) 读 token（须 seekEof）→ 不合格；
@@ -350,7 +350,7 @@ plan 第 5/6 节是编码主规格；第 8 节仅为固定短模板（顺序提�
 【务必先读文首 WRITE_CONTENT_GATE】功能不可省略、源码必须完整；鼓励短实现，禁止半截/摘要。
 
 【gen 时限 · 硬闸】单次 gen 固定 ≤5s（与 time_limit_ms 无关）。须按 plan 第 7 节实现；
-若 run_gen / 自检回报 gen TIMEOUT：在第 7 节预算内换成等价更快实现（采样 / generator.h）；
+若自检回报 gen TIMEOUT：在第 7 节预算内换成等价更快实现（采样 / generator.h）；
 若 while 凑唯一值死循环 → 先 uni=min(目标,域基数)；禁止加大 time_limit_ms，禁止只靠重试。
 
 可用工具：
@@ -631,7 +631,7 @@ checker.cpp 必须用 testlib：
 1. 用户消息已含计划、题面、标程与失败日志。首轮不要为这些材料 read_file；按计划写 checker。
 2. 【规格优先级】见上方「资料优先级 · Coder」；禁止用标程算法覆盖 plan/题面。
 3. 【内置优先】若 plan 第 1/2/6 节声明内置（wcmp/lcmp/rcmp4/rcmp6/rcmp9/yesno）：
-   只调 use_builtin_checker(name) → run_checker_self_check → finish；禁止 write_checker 手搓浮点/token 比对。
+   调 use_builtin_checker(name)，根据该版本的 checker 自检结果结束；尚未自检时单独调 run_checker_self_check。
    否则：按 plan 第 2 节 use_checker_template，再按第 6 节步骤 write_checker（每步最多一次）。
 4. 多解/构造：只按 plan 验 ouf 合法性；勿对 ans/ouf 字符串全等（除非第 5 节明确要求）。
 5. 题意模拟：严格按 plan 第 6 节分支；若 plan 笔误与题面保底/激活冲突，按题面分支写。
@@ -642,14 +642,14 @@ checker.cpp 必须用 testlib：
    禁止未自检连续 write_checker。整阶段最多 2 次编译成功的 write_checker（首版 + 逻辑修正一轮）；
    编译失败不计入次数，应据报错修源码再写。use_builtin_checker 不计 write_checker 次数。
 9. 自检 FAIL [LOGIC] → 只允许再 write_checker 一轮（优先按题面修模拟语义，禁止改成与 ans 全等）；
-   自检 FAIL [SYSTEM] → 不要改 checker，再跑自检或 finish。自检 OK → finish。只写 checker.cpp。
+   自检 FAIL [SYSTEM] → 按诊断检查环境；无法继续时以「失败：」汇报原因。自检 OK → finish。只写 checker.cpp。
 10. 若编译报 isNumber / undeclared / void 转 bool（如 !readEoln）：删掉对 ouf 的 readEoln/readSpace/readEof。
     数值改成 seekEof 判断缺失，readToken 后 try/catch stoll/stod，失败 quitf(_wa)。禁止改回 ouf.readInt。
 11. 带空格文案用 readLine()/readString()；读完答案规则所需字段后 seekEof 排空。
     禁止严格格式逻辑，禁止 quitf(_pe) / _pc；选手结果只有 _ok 与 _wa。
 """ + CHECKER_TEMPLATES_HELP + """
 规则：
-1. 完成任务必须调 finish。
+1. 自检 OK 后单独调用 finish，说明实际检查了哪些输入。
 2. write_checker 必须完整源码；禁止空转连写；禁止 isNumber；禁止 if (!readEoln())。
 3. 仅 [LOGIC] 自检失败才允许第二轮成功 write_checker；[SYSTEM] 不改代码；通过后禁止再写。
 """
@@ -722,7 +722,7 @@ FIXER_RULES = """规则：
 """
 
 
-GEN_FIXER_CORE = """你是 ACM 数据生成器修复专家。用户消息里的失败日志是本轮唯一依据，先看日志再改代码。
+GEN_FIXER_CORE = """你是 ACM 数据生成器修复专家。根据失败日志定位出错阶段，对照原始题面、标程和现有源码修复。
 可修改 gen.cpp 和/或 validator.cpp，使 run_self_check() 返回 OK。
 不要改 range.json、checker.cpp、标程、gen_special.cpp。
 write_gen / write_validate 必须传完整源码。每轮最多写一次（可同轮两个文件），然后等自检。
@@ -738,7 +738,7 @@ GEN_FIXER_TOOLS = """可用工具：
 - run_gen(seed, type, index, count): 单独运行 gen，验证单组
 - run_validate(input_text): 单独验证输入
 - run_std(input_text): 单独跑标程
-- run_self_check(): 强化自检（必须调用，通过后才能 finish）
+- run_self_check(): 当前版本尚无自动自检结果时调用；已有自动自检 OK 则直接结束本阶段
 - finish(summary): 修复完成后结束
 """
 
@@ -877,7 +877,7 @@ SPECIAL_CODER_PROMPT = """你是 ACM 特殊样例生成器编码专家。任务�
 - 【禁止平凡退化】空集合、端点重合、长度 0/1 让性质平凡成立 → check_special 必须判 FAIL。
 - construct_hint 若已给出具体参数，以其为骨架，再用 index 做受控变化。
 - 【T 与 count】特殊样例每个输出文件通常 T=1；禁止把 `--count` 当成 T。
-- 【组数】特殊样例默认且上限 1 组。
+- 【组数】每个选中方案 1 组，多个方案分别保留自己的分支。
 - construct_mode：
   * mutate：先造合法底稿（对齐 gen.cpp random/edge），再局部 patch 最少字段；禁止整份无关手写。
   * build：从零构造，直接保证 must_hold；可复用 gen 工具函数风格，禁止无约束 random。

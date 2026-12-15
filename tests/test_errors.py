@@ -37,3 +37,12 @@ class TestPersistError:
     def test_format_keeps_short(self):
         s = "ERROR: short"
         assert format_error_for_progress(s) == s
+
+    def test_diagnostics_mask_contacts_and_credentials_in_every_copy(self, tmp_path):
+        details = 'ERROR: 校验失败 author@example.test api_key="privatefixture123"'
+        persist_error(tmp_path, details, tool="run_self_check")
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                saved = path.read_text(encoding="utf-8")
+                assert "author@example" not in saved and "privatefixture123" not in saved
+        assert format_error_for_progress(details) == 'ERROR: 校验失败 [邮箱已隐藏] api_key="[凭证已隐藏]"'

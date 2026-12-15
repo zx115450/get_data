@@ -1,7 +1,12 @@
-ACM 出数据
+ACM 出数据（命令行）
 
-1. 开始菜单或桌面快捷方式启动「ACM出数据」。
-2. 第一次运行会在安装目录生成 .env。用记事本打开，填入 LLM_API_KEY（以及需要的 LLM_BASE_URL、LLM_MODEL），保存后重新打开程序。
+1. 安装后在安装目录打开终端，或使用开始菜单「打开配置目录」。
+2. 第一次运行会在安装目录生成 .env。用记事本打开，填入 LLM_API_KEY（以及需要的 LLM_BASE_URL、LLM_MODEL），保存后再执行命令。
    默认安装目录：%LOCALAPPDATA%\ACM出数据
-3. 题目、任务和缓存也在这个目录的 problems、jobs、.cache 里。升级安装不会删这些文件。
-4. 生成数据仍需要本机能在命令行运行 g++。未安装时请先安装 MinGW-w64 或 MSYS2，并把 g++.exe 所在目录加入 PATH。
+3. 常用命令示例：
+   ACM出数据.exe check-config
+   ACM出数据.exe gen --problem problems\example --out out --zip data.zip
+   ACM出数据.exe gen-kit --kit generation-kit.zip --generator gen.py --validator validate.py --out result
+4. 题目、任务和缓存也在这个目录的 problems、jobs、.cache 里。升级安装不会删这些文件。
+5. 生成数据仍需要本机能在命令行运行 g++。未安装时请先安装 MinGW-w64 或 MSYS2，并把 g++.exe 所在目录加入 PATH。
+6. Web 工作台请按仓库 README 与 docs 中的 Web 启动说明配置，不依赖本桌面安装包。

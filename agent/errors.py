@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from utils.redaction import redact_sensitive_text
+
 
 def is_error_text(text: str | None) -> bool:
     """是否视为应完整落盘的失败文本。"""
@@ -46,7 +48,7 @@ def persist_error(
       - errors/errors.jsonl（一行元数据 + 全文）
     另写一份分文件：errors/stepNNN_tool.txt 或 errors/<kind>.txt
     """
-    body = text if text is not None else ""
+    body = redact_sensitive_text(text or "")
     root = Path(work_dir)
     err_dir = root / "errors"
     try:
@@ -103,7 +105,7 @@ def persist_error(
 
 def format_error_for_progress(text: str, *, limit: int = 6000) -> str:
     """进度用：尽量保留首条 error: 行与全文前缀；过长则标明完整已落盘。"""
-    s = text or ""
+    s = redact_sensitive_text(text or "")
     if len(s) <= limit:
         return s
 

@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from agent import tools
+from agent import call_chain, tools
 from storage import job_store
 from knowledge.few_shots import normalize_problem_types
 from pipeline.gen_data import special_enabled
@@ -155,12 +155,13 @@ def _run_job_impl(
         job_store.add_progress(job, "【复用】客户端要求跳过同题复用，按新任务执行。")
         resume_info, resume_failure_block = None, ""
     else:
-        resume_info, resume_failure_block = resume.try_resume(
-            job, job_dir, problem_statement, std_code, lang,
-            lookback=3,
-            prefer_parent_id=prefer_parent or None,
-            request_fingerprint=request_fingerprint,
-        )
+        with call_chain.span("job.resume"):
+            resume_info, resume_failure_block = resume.try_resume(
+                job, job_dir, problem_statement, std_code, lang,
+                lookback=3,
+                prefer_parent_id=prefer_parent or None,
+                request_fingerprint=request_fingerprint,
+            )
 
     # 父任务已成功：只挂 zip，整条流水线直接结束
     if isinstance(resume_info, dict) and resume_info.get("short_circuit"):
@@ -179,7 +180,8 @@ def _run_job_impl(
 
     # 1) 准备标程
     job_store.add_progress(job, f"【阶段 1/5】准备标程 (lang={lang})")
-    std_cmd = scaffold.compile_std(job_dir, std_code, lang)
+    with call_chain.span("job.prepare_standard"):
+        std_cmd = scaffold.compile_std(job_dir, std_code, lang)
     job_store.add_progress(job, f"标程就绪: {std_cmd}")
     if lang == "cpp" and os.name == "nt":
         job_store.add_progress(job, "标程编译已加大栈(16MB)")
@@ -233,24 +235,26 @@ def _run_job_impl(
         if auto_discover_special:
             range_json["auto_discover_special"] = True
 
-    context = agent.prepare_generation_context(
-        problem_statement, data_range_desc, output_desc, std_code, lang,
-        eff_type, eff_type, range_json, resume_failure_block, job_dir, job,
-        gen_user_hint=gen_user_hint,
-        special_samples_desc=special_samples_desc,
-        special_samples_count=special_samples_count,
-        auto_discover_special=auto_discover_special,
-    )
+    with call_chain.span("job.prepare_context"):
+        context = agent.prepare_generation_context(
+            problem_statement, data_range_desc, output_desc, std_code, lang,
+            eff_type, eff_type, range_json, resume_failure_block, job_dir, job,
+            gen_user_hint=gen_user_hint,
+            special_samples_desc=special_samples_desc,
+            special_samples_count=special_samples_count,
+            auto_discover_special=auto_discover_special,
+        )
     stmt_plain = context.statement
     output_plain = context.output_description
     std_for_prompt = context.std_for_prompt
-    summary, eff_type = agent.run_gen_agent(
-        job, job_dir, "", eff_type, range_json, resume_info, on_event,
-        context=context,
-        special_samples_desc=special_samples_desc,
-        special_samples_count=special_samples_count,
-        auto_discover_special=auto_discover_special,
-    )
+    with call_chain.span("job.generate_programs"):
+        summary, eff_type = agent.run_gen_agent(
+            job, job_dir, "", eff_type, range_json, resume_info, on_event,
+            context=context,
+            special_samples_desc=special_samples_desc,
+            special_samples_count=special_samples_count,
+            auto_discover_special=auto_discover_special,
+        )
     # 续跑路径可能返回字符串，统一为列表便于下游处理
     if isinstance(eff_type, str):
         eff_type = normalize_problem_types(eff_type) or [eff_type]
@@ -258,77 +262,82 @@ def _run_job_impl(
 
     # 3) 校验产物
     job_store.add_progress(job, "【阶段 3/5】校验产物 (range.json / gen / validator)")
-    if not range_file.exists():
-        raise RuntimeError("Agent 没有产出 range.json")
-    from pipeline.gen_data import normalize_range_json, validate_range_json
-    try:
-        produced = json.loads(range_file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"Agent 产出的 range.json 不是合法 JSON: {e}")
-    if eff_type:
-        produced["problem_type"] = produced.get("problem_type") or eff_type
-    produced["std_cmd"] = std_cmd
-    produced = normalize_range_json(produced)
-    errs = validate_range_json(produced)
-    if errs:
-        raise RuntimeError("range.json 不合法:\n" + "\n".join(f"  - {e}" for e in errs))
+    with call_chain.span("job.validate_artifacts"):
+        if not range_file.exists():
+            raise RuntimeError("Agent 没有产出 range.json")
+        from pipeline.gen_data import normalize_range_json, validate_range_json
+        try:
+            produced = json.loads(range_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"Agent 产出的 range.json 不是合法 JSON: {e}")
+        if eff_type:
+            produced["problem_type"] = produced.get("problem_type") or eff_type
+        produced["std_cmd"] = std_cmd
+        produced = normalize_range_json(produced)
+        errs = validate_range_json(produced)
+        if errs:
+            raise RuntimeError("range.json 不合法:\n" + "\n".join(f"  - {e}" for e in errs))
 
-    sp_constraints = produced.get("special_constraints") or []
-    if sp_constraints:
-        job_store.add_progress(job, f"题目特殊结构约束: {sp_constraints}")
+        sp_constraints = produced.get("special_constraints") or []
+        if sp_constraints:
+            job_store.add_progress(job, f"题目特殊结构约束: {sp_constraints}")
 
-    has_gen = (job_dir / _exe("gen")).exists() or (job_dir / "gen.py").exists() or (job_dir / "gen.cpp").exists()
-    has_val = (job_dir / _exe("validator")).exists() or (job_dir / "validate.py").exists() or (job_dir / "validator.cpp").exists()
-    if not has_gen or not has_val:
-        with job.lock:
-            tail = list(job.progress)[-8:]
-        missing = []
-        if not has_gen:
-            missing.append("gen")
-        if not has_val:
-            missing.append("validator")
-        raise RuntimeError(
-            f"Agent 没有产出 {' / '.join(missing)}。\n"
-            f"Agent summary: {summary!r}\n"
-            f"最后几条进度:\n" + "\n".join(f"  {t}" for t in tail)
-            + "\n常见原因：LLM 未调工具就返回文本（被当成 finish）、"
-            f"Gen Agent 步数预算用尽、或 write_gen/write_validate 编译失败循环。"
-            f"完整日志见 {job_dir / 'agent_log.txt'}。"
-        )
+        has_gen = (job_dir / _exe("gen")).exists() or (job_dir / "gen.py").exists() or (job_dir / "gen.cpp").exists()
+        has_val = (job_dir / _exe("validator")).exists() or (job_dir / "validate.py").exists() or (job_dir / "validator.cpp").exists()
+        if not has_gen or not has_val:
+            with job.lock:
+                tail = list(job.progress)[-8:]
+            missing = []
+            if not has_gen:
+                missing.append("gen")
+            if not has_val:
+                missing.append("validator")
+            raise RuntimeError(
+                f"Agent 没有产出 {' / '.join(missing)}。\n"
+                f"Agent summary: {summary!r}\n"
+                f"最后几条进度:\n" + "\n".join(f"  {t}" for t in tail)
+                + "\n常见原因：LLM 未调工具就返回文本（被当成 finish）、"
+                f"Gen Agent 步数预算用尽、或 write_gen/write_validate 编译失败循环。"
+                f"完整日志见 {job_dir / 'agent_log.txt'}。"
+            )
 
     # 3.5) Checker
-    review.run_checker(
-        job, job_dir, special_judge, builtin_checker, stmt_plain,
-        range_plain, output_plain, std_for_prompt, produced,
-        resume_failure_block, on_event,
-    )
+    if special_judge:
+        with call_chain.span("job.checker"):
+            review.run_checker(
+                job, job_dir, special_judge, builtin_checker, stmt_plain,
+                range_plain, output_plain, std_for_prompt, produced,
+                resume_failure_block, on_event,
+            )
 
     # 4/5) 批量生成与打包
     # 启用特殊样例时：先生成常规数据 → Special Plan/Coder → 再补特殊组 → 打包
     special_hook = None
     if special_enabled(produced) or (special_samples_desc or "").strip():
         def special_hook():
-            run_special_agent(
-                job,
-                job_dir,
-                produced,
-                eff_type,
-                on_event,
-                stmt_plain=stmt_plain,
-                range_plain=range_plain,
-                special_samples_desc=special_samples_desc or produced.get("special_samples_desc") or "",
-                special_samples_count=int(
-                    produced.get("special_samples_count") or special_samples_count or 1
-                ),
-            )
+            with call_chain.span("job.special"):
+                run_special_agent(
+                    job,
+                    job_dir,
+                    produced,
+                    eff_type,
+                    on_event,
+                    stmt_plain=stmt_plain,
+                    range_plain=range_plain,
+                    special_samples_desc=special_samples_desc or produced.get("special_samples_desc") or "",
+                    special_samples_count=int(
+                        produced.get("special_samples_count") or special_samples_count or 1
+                    ),
+                )
 
-    result = batch.run_batch_and_pack(
-        job, job_dir, produced, eff_type, special_judge,
-        stmt_plain=stmt_plain,
-        range_plain=range_plain,
-        on_event=on_event,
-        after_regular_hook=special_hook,
-    )
+    with call_chain.span("job.batch_and_pack"):
+        result = batch.run_batch_and_pack(
+            job, job_dir, produced, eff_type, special_judge,
+            stmt_plain=stmt_plain,
+            range_plain=range_plain,
+            on_event=on_event,
+            after_regular_hook=special_hook,
+        )
     return result
 
 
@@ -356,21 +365,26 @@ def run_job(job: job_store.Job, std_code: str, lang: str,
     range_file = job_dir / "range.json"
     cancelled = False
     try:
-        return _run_job_impl(
-            job, std_code, lang,
-            problem_statement, data_range_desc,
-            problem_type,
-            output_desc,
-            range_json,
-            special_judge,
-            builtin_checker,
-            resume_context,
-            gen_user_hint=gen_user_hint,
-            special_samples_desc=special_samples_desc,
-            special_samples_count=special_samples_count,
-            auto_discover_special=auto_discover_special,
-            skip_resume=skip_resume,
-        )
+        with call_chain.span("job.run") as run_span:
+            result = _run_job_impl(
+                job, std_code, lang,
+                problem_statement, data_range_desc,
+                problem_type,
+                output_desc,
+                range_json,
+                special_judge,
+                builtin_checker,
+                resume_context,
+                gen_user_hint=gen_user_hint,
+                special_samples_desc=special_samples_desc,
+                special_samples_count=special_samples_count,
+                auto_discover_special=auto_discover_special,
+                skip_resume=skip_resume,
+            )
+            if isinstance(result, dict):
+                run_span.set_attribute("reused_package", bool(result.get("short_circuit")))
+                run_span.set_attribute("special_failed", bool(result.get("special_failed")))
+            return result
     except (Exception, KeyboardInterrupt, SystemExit) as e:
         cancelled = isinstance(e, (KeyboardInterrupt, SystemExit)) or "客户端请求取消" in str(e)
         stage = failure.infer_failure_stage(list(job.progress))

@@ -4,8 +4,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from agent import prompts, tools
-from agent.core import run as agent_run
+from agent import call_chain, prompts, tools
+from agent.core import is_failure_summary, run as agent_run
 from agent.tools.self_check import _clear_out_pairs
 from agent.llm import chat_text
 from agent.verification import VerificationRecord, capture_verification, matching_fast_result
@@ -36,6 +36,8 @@ from pipeline.gen_data import (
     MIN_REGULAR_COUNT,
     _clamp_regular_count,
     infer_regular_count,
+    _selected_scheme_schedule,
+    random_indices,
 )
 
 RANGE_TOOL_SCHEMAS = [
@@ -45,13 +47,13 @@ RANGE_TOOL_SCHEMAS = [
 CODER_TOOL_SCHEMAS = [
     s for s in tools.TOOL_SCHEMAS
     if s["function"]["name"] in {
-        "read_file", "read_range", "write_gen", "write_validate", "run_self_check", "finish"
+        "read_file", "read_range", "search_authoring_guides", "write_gen", "write_validate", "run_self_check", "finish"
     }
 ]
 GEN_FIXER_TOOL_SCHEMAS = [
     s for s in tools.TOOL_SCHEMAS
     if s["function"]["name"] in {
-        "read_file", "read_range", "write_gen", "write_validate", "run_gen", "run_validate", "run_std",
+        "read_file", "read_range", "search_authoring_guides", "write_gen", "write_validate", "run_gen", "run_validate", "run_std",
         "run_self_check", "finish",
     }
 ]
@@ -196,7 +198,6 @@ def _run_range_only_agent(
                 "\n\n【已有 range.json（校验失败，必须重写）】\n"
                 f"问题：{'; '.join(verrs[:6])}\n"
                 f"```json\n{json.dumps(cand, ensure_ascii=False, indent=2)}\n```\n"
-                "请 write_range 写出修正后的完整 JSON，再 finish（summary 以「重写:」开头）。\n"
             )
             job_store.add_progress(
                 job, f"【Range】已有 range 校验失败，强制重写: {verrs[0]}"
@@ -210,8 +211,6 @@ def _run_range_only_agent(
             existing_note = (
                 "\n\n【已有 range.json（待审核）】\n"
                 f"```json\n{json.dumps(existing, ensure_ascii=False, indent=2)}\n```\n"
-                "请判断是否合理：合理则不要 write_range，直接 finish（summary 以「复用:」开头）；"
-                "不合理则 write_range 完整重写后再 finish（summary 以「重写:」开头）。\n"
             )
             job_store.add_progress(
                 job,
@@ -225,10 +224,10 @@ def _run_range_only_agent(
     pre_titles_block = ""
     if pre_titles:
         pre_titles_block = (
-            "\n\n【预扫描到的特殊结构约束（请据此填写 special_constraints）】\n"
+            "\n\n【题面中提到的结构（待核对是否属于输入保证）】\n"
             + "\n".join(f"- {t}" for t in pre_titles)
-            + "\n请确认这些约束确实出现在题面里（不要凭空加），"
-            "并补充题面里其它未被预扫描到的隐含约束。每条都要在 edge_cases 里加对应边界。\n"
+            + "\n只把题目保证对所有合法输入成立的性质写入 special_constraints。"
+            "若任务是判定或计数，按题意覆盖不成立或答案为零的合法输入。\n"
         )
 
     std_hint = ""
@@ -253,15 +252,15 @@ def _run_range_only_agent(
 
     if existing is not None:
         action_line = (
-            "若判定已有 range 合理：禁止 write_range，直接 finish；"
-            "若不合理：write_range 重写完整 JSON 后 finish。"
+            "审核后可原样复用时，单独调用 finish，summary 以「复用:」开头并说明依据。"
+            "需要修改时，调用 write_range 提交完整的新方案。"
         )
         progress_label = "【Range】启动 range-only Agent 审核已有 range.json"
     elif existing_note:
-        action_line = "已有 range 校验失败，必须 write_range 重写后 finish。"
+        action_line = "已有 range 校验失败，调用 write_range 提交修正后的完整方案。"
         progress_label = "【Range】启动 range-only Agent 重写非法 range.json"
     else:
-        action_line = "无已有方案：write_range 写出完整 JSON 后 finish。"
+        action_line = "首次创建方案时，调用 write_range 提交完整 JSON。"
         progress_label = "【Range】启动 range-only Agent 写 range.json"
 
     range_task = (
@@ -284,7 +283,7 @@ def _run_range_only_agent(
         f"约束极值名须带 edge_ 前缀（edge_k_min，禁止 k_min）；结构名可无前缀。"
         f"{action_line}"
         f"write_range 每步最多一次；若返回 ERROR（缺 content / JSON 非法 / 校验失败），下一轮整份修正再写，可反复直到成功。"
-        f"无已有文件时禁止 finish「无需重写」。"
+        f"write_range 写入成功即结束本阶段。"
         f"务必填写 special_constraints 字段（即使为空数组也要写）。\n"
         f"务必填写 problem_type：一个或多个与题面一致的英文标识符（如 tree / tree,multi_test / [tree,multi_test]）。\n"
     )
@@ -299,6 +298,8 @@ def _run_range_only_agent(
         tool_schemas=RANGE_TOOL_SCHEMAS,
     )
     job_store.add_progress(job, f"【Range】结束: {summary}")
+    if is_failure_summary(summary) or summary.startswith("预算用尽"):
+        raise RuntimeError(f"Range 方案审核未完成：{summary}")
 
     if not path.is_file():
         if existing is not None:
@@ -313,6 +314,8 @@ def _run_range_only_agent(
     except json.JSONDecodeError as e:
         raise RuntimeError(f"Range Agent 产出的 range.json 不是合法 JSON: {e}") from e
 
+    if not isinstance(data, dict):
+        raise RuntimeError("Range Agent 产出的 range.json 顶层必须是 JSON 对象")
     data = normalize_range_json(dict(data))
     data.pop("std_cmd", None)
     typ = resolve_problem_types_from_range(data, stmt_plain, range_plain, std_code)
@@ -434,7 +437,7 @@ def _build_planner_few_shot_block(
         "（几行几个数、n+数组、边列表形态、printf 字段顺序）"
         "与范例约束常数；禁止把要点扩写成完整源码或伪代码。\n"
         "第 1 节输入格式、是否多测、自环/有向/边权一律只写本题标程读入；"
-        "第 4/8 节必须写清各轴小中大全组合（变量名用本题的，不必叫 t/n/ai）；"
+        "第 4/8 节写清实际 random 编号可覆盖的合法档位组合（变量名用本题的）；"
         "禁止 random 恒组数=1、禁止数值轴全程打满；"
         "第 5/8 节只描述如何打印【本题输入】，不得套用范例输出形态。"
     )
@@ -640,8 +643,6 @@ def _build_planner_task(
     range_json: dict,
     eff_type: str | list[str],
     gen_user_hint: str = "",
-    special_samples_desc: str = "",
-    special_samples_count: int = 1,
     few_shot_block: str = "",
 ) -> tuple[str, str]:
     """构造 Planner 阶段的 (system_prompt, user_prompt)。使用纯文本 chat，不调用工具。
@@ -649,13 +650,7 @@ def _build_planner_task(
     必须含标程（std_block），以便写死输入格式与复杂度预算。
     few_shot_block 应为压缩结构要点（非完整源码）。
     """
-    special_note = ""
-    if (special_samples_desc or "").strip():
-        special_note = (
-            f"\n\n【特殊样例说明】range.json 含 special_samples_desc（{special_samples_count} 组），"
-            "count 仅为常规组数，特殊组由后续按方案叠加；edge_cases 不要写 special_samples；"
-            "本 plan 只规划 gen.cpp / validator.cpp，不要规划 gen_special.cpp。"
-        )
+    schedule_note = _batch_schedule_note(range_json)
     gen_hint_block = ""
     if (gen_user_hint or "").strip():
         gen_hint_block = (
@@ -673,12 +668,22 @@ def _build_planner_task(
         f"{output_block}"
         f"{std_block}"
         f"\n【range.json】\n```json\n{json.dumps(range_json, ensure_ascii=False, indent=2)}```\n"
-        f"{special_note}"
+        f"{schedule_note}\n只规划常规生成器和输入校验器，特殊构造留给后续专项阶段。\n"
         f"{gen_hint_block}"
         f"{few_shot_block}"
         f"\n题型: {', '.join(eff_type) if isinstance(eff_type, list) else (eff_type or '')}\n"
     )
     return prompts.build_planner_prompt(), user_prompt
+
+
+def _batch_schedule_note(range_json: dict) -> str:
+    count = int(range_json.get("count") or DEFAULT_REGULAR_COUNT)
+    specials = sum(n for _, n in _selected_scheme_schedule(range_json))
+    indices = random_indices(count, len(range_json.get("edge_cases") or []), specials)
+    random_slots = (f"random {len(indices)} 组，--index 为 {indices.start} 至 {indices.stop - 1}"
+                    if indices else "random 0 组")
+    return (f"【当前 range.json 的批跑编号】共 {count} 组，边界 {indices.start} 组，"
+            f"{random_slots}，特殊 {count - indices.stop} 组。按这些零基编号计算可覆盖的合法组合。")
 
 
 def _plan_looks_complete(plan_text: str) -> bool:
@@ -815,7 +820,6 @@ def _build_coder_task(
     resume_failure_block: str,
     gen_user_hint: str = "",
     special_samples_desc: str = "",
-    special_samples_count: int = 1,
     plan_text: str = "",
 ) -> str:
     """构造 Coder 的用户消息：计划、题面、标程、失败日志。规则在系统提示里。
@@ -852,6 +856,7 @@ def _build_coder_task(
     parts = [
         "请按系统提示，把计划实现为 gen.cpp 与 validator.cpp。\n",
         write_order,
+        _batch_schedule_note(range_json),
     ]
     if type_label:
         parts.append(f"题型: {type_label}\n")
@@ -891,8 +896,7 @@ def _build_coder_task(
     if (special_samples_desc or "").strip():
         parts.append(
             "\n【特殊样例说明】"
-            + str(special_samples_count)
-            + " 组\n"
+            + "以下构造由后续 SpecialCoder 处理。\n"
             + special_samples_desc.strip()[:400]
         )
     return "\n".join(parts)
@@ -1035,14 +1039,15 @@ def run_gen_agent(
         f"Agent prompt stages: {stage_keys} | range="
         + ("审核已有" if existing_for_review and existing_for_review.get("constraints") else "新建"),
     )
-    range_json, typ, range_reused = _run_range_only_agent(
-        job, job_dir, stmt_plain, range_plain, std_code, "", on_event,
-        gen_user_hint=gen_user_hint,
-        special_samples_desc=special_samples_desc,
-        special_samples_count=special_samples_count,
-        auto_discover_special=auto_discover_special,
-        existing_range=existing_for_review,
-    )
+    with call_chain.span("job.range"):
+        range_json, typ, range_reused = _run_range_only_agent(
+            job, job_dir, stmt_plain, range_plain, std_code, "", on_event,
+            gen_user_hint=gen_user_hint,
+            special_samples_desc=special_samples_desc,
+            special_samples_count=special_samples_count,
+            auto_discover_special=auto_discover_special,
+            existing_range=existing_for_review,
+        )
 
     # 若 HintAnalyzer 判定需要特殊构造：把 scheme 写入 range.json。
     # 常规测例数仍由 Range Agent 决定；special 组由后续 SpecialCoder 阶段叠加。
@@ -1130,8 +1135,6 @@ def run_gen_agent(
             range_json or {},
             typ,
             gen_user_hint=gen_user_hint,
-            special_samples_desc=special_samples_desc,
-            special_samples_count=special_samples_count,
             few_shot_block=planner_few_shot,
         )
         job_store.add_progress(
@@ -1139,7 +1142,8 @@ def run_gen_agent(
             "【Plan】启动 Planner（含标程/输出描述 + 压缩 few-shot）生成 gen_plan.md",
         )
         try:
-            plan_text = chat_text(system_prompt, user_prompt, temperature=0.3)
+            with call_chain.span("job.plan"):
+                plan_text = chat_text(system_prompt, user_prompt, temperature=0.3)
         except Exception as e:
             plan_text = ""
             job_store.add_progress(job, f"【Plan】Planner 调用失败: {type(e).__name__}: {e}")
@@ -1172,7 +1176,7 @@ def run_gen_agent(
             ):
                 multi_retry = (
                     "\n【分布硬约束】第 4/8 节必须写清本题组数/规模/数值轴（名从 constraints 来）"
-                    "的小中大【全组合】（bA=i%3，bB=(i/3)%3 规模硬约定）；"
+                    "在实际 random 编号能覆盖的档位组合（bA=i%3，bB=(i/3)%3 为规模）；"
                     "禁止 random 恒组数=1；有 sum 时禁止双顶格。"
                 )
             retry_prompt = (
@@ -1182,7 +1186,8 @@ def run_gen_agent(
                 f"{multi_retry}"
             )
             try:
-                plan_text = chat_text(system_prompt, retry_prompt, temperature=0.25)
+                with call_chain.span("job.plan_retry"):
+                    plan_text = chat_text(system_prompt, retry_prompt, temperature=0.25)
             except Exception as e:
                 job_store.add_progress(job, f"【Plan】Planner 补写失败: {type(e).__name__}: {e}")
         elif plan_text.strip() and not _plan_looks_complete(plan_text):
@@ -1218,7 +1223,8 @@ def run_gen_agent(
                 f"【原计划】\n{plan_text}"
             )
             try:
-                compressed = chat_text(system_prompt, compress_prompt, temperature=0.2)
+                with call_chain.span("job.plan_compress"):
+                    compressed = chat_text(system_prompt, compress_prompt, temperature=0.2)
                 if _plan_is_usable(compressed):
                     plan_text = compressed
             except Exception as e:
@@ -1258,7 +1264,6 @@ def run_gen_agent(
         resume_failure_block,
         gen_user_hint=gen_user_hint,
         special_samples_desc=special_samples_desc,
-        special_samples_count=special_samples_count,
         plan_text=plan_body,
     )
     if not plan_body:
@@ -1270,18 +1275,19 @@ def run_gen_agent(
         job_store.add_progress(job, "【Execute】Coder 用户消息只含计划、题面、标程与失败日志")
 
     budget = CodingBudget(max_calls=60)
-    coder_summary, verification = _run_coding_stage(
-        coder_task,
-        budget=budget,
-        max_steps=12,
-        verbose=False,
-        on_event=on_event,
-        system_prompt=prompts.build_coder_prompt(typ),
-        tool_schemas=CODER_TOOL_SCHEMAS,
-        write_check_discipline=True,
-        self_check_fast=True,
-        self_check_args=_GEN_SELF_CHECK_ARGS,
-    )
+    with call_chain.span("job.coder"):
+        coder_summary, verification = _run_coding_stage(
+            coder_task,
+            budget=budget,
+            max_steps=12,
+            verbose=False,
+            on_event=on_event,
+            system_prompt=prompts.build_coder_prompt(typ),
+            tool_schemas=CODER_TOOL_SCHEMAS,
+            write_check_discipline=True,
+            self_check_fast=True,
+            self_check_args=_GEN_SELF_CHECK_ARGS,
+        )
     job_store.add_progress(job, f"Coder 结束: {coder_summary}")
 
     # 失败统一进入同一个调度器：fast/full 不再各自创建独立修复预算。

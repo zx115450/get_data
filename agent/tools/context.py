@@ -3,6 +3,9 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import time
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
@@ -93,21 +96,15 @@ def _pick_gen_exe(typ: str) -> str:
     return "gen"
 
 
-def _include_flags() -> str:
-    """g++ -I 指向公共 sandbox，使 #include \"testlib.h\" / \"generator.h\" 无需拷贝到 job。"""
-    inc = _SANDBOX.resolve().as_posix()
-    return f'-I"{inc}"'
-
-
-def _stack_link_flags(stack_bytes: int | None) -> str:
+def _stack_link_flags(stack_bytes: int | None) -> list[str]:
     """链接期扩大栈；Windows 用 --stack，POSIX 尽量用 -z stack-size（失败可降级）。"""
     if not stack_bytes or stack_bytes <= 0:
-        return ""
+        return []
     n = int(stack_bytes)
     if os.name == "nt":
-        return f" -Wl,--stack,{n}"
+        return [f"-Wl,--stack,{n}"]
     # GNU gold/lld 支持；GNU ld 可能失败，调用方应准备重试
-    return f" -Wl,-z,stack-size={n}"
+    return [f"-Wl,-z,stack-size={n}"]
 
 
 def _runtime_stack_limit_mb() -> int | None:
@@ -121,29 +118,43 @@ def _compile_cpp(
     src_name: str,
     out_base: str,
     *,
+    content: str,
     timeout: int = 60,
     stack_bytes: int | None = None,
     cwd: Path | None = None,
 ) -> tuple[int, str, str]:
-    """在当前 job 目录（或指定 cwd）下编译单个 C++ 源文件，自动带 sandbox include。"""
-    work = cwd if cwd is not None else _wd()
+    """Save the attempted source and publish its executable only after a successful link."""
+    work = (cwd if cwd is not None else _wd()).resolve()
+    exe_name = _exe(out_base)
+    destination = work / exe_name
     flags = _stack_link_flags(stack_bytes)
-    cmd = (
-        f'g++ -std=c++17 -I{_SANDBOX.resolve().as_posix()}{flags} '
-        f'{src_name} -o {_exe(out_base)}'
-    )
-    rc, out, err = safe_run(cmd, timeout=timeout, cwd=str(work))
-    # POSIX 上部分链接器不认 stack-size：去掉栈参数重试一次
-    if rc != 0 and flags and os.name != "nt" and stack_bytes:
-        cmd2 = (
-            f'g++ -O2 -std=c++17 {_include_flags()} '
-            f'{src_name} -o {_exe(out_base)}'
-        )
-        rc2, out2, err2 = safe_run(cmd2, timeout=timeout, cwd=str(work))
-        if rc2 == 0:
-            return rc2, out2, (err2 or "") + "\n(note: stack-size link flag unsupported; runtime RLIMIT_STACK will apply)"
-        return rc, out, err
-    return rc, out, err
+    try:
+        source = work / src_name
+        if not source.resolve().is_relative_to(work):
+            return 125, "", "编译源码须位于当前工作目录。"
+        # Self-check and resume use the executable's presence as a readiness signal.
+        # If a running program locks the old executable, keep its old source too.
+        destination.unlink(missing_ok=True)
+        source.write_text(content, encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix=".compile-", dir=work) as directory:
+            staged = Path(directory) / exe_name
+            args = ["-I", str(_SANDBOX.resolve()), src_name, "-o", str(staged)]
+            deadline = time.monotonic() + timeout
+            rc, out, err = safe_run(["g++", "-std=c++17", *flags, *args], timeout=timeout, cwd=str(work))
+            if rc not in (0, 124) and flags and os.name != "nt":
+                # Only retry an unsupported linker option. A source error or an expired
+                # deadline cannot be repaired by compiling the same source again.
+                diagnosis = (err or "").lower()
+                remaining = int(deadline - time.monotonic())
+                if remaining > 0 and ("-z" in diagnosis or "stack-size" in diagnosis) and any(
+                    word in diagnosis for word in ("unknown", "unrecognized", "unsupported", "not supported", "invalid")
+                ):
+                    rc, out, err = safe_run(["g++", "-std=c++17", *args], timeout=remaining, cwd=str(work))
+            if rc == 0:
+                staged.replace(destination)
+            return rc, out, err
+    except OSError as error:
+        return 125, "", f"无法更新 {src_name} 或其可执行文件：{error}"
 
 
 def prewarm_generator_headers() -> None:
@@ -196,22 +207,22 @@ def _std() -> str:
     return get_context().std_cmd
 
 
-def _resolve_std_cmd() -> str:
-    """解析可用的标程命令：优先 job 目录下已编译的 std，返回绝对路径。"""
-    local = _wd() / _exe("std")
-    if local.is_file():
-        return str(local.resolve())
+def _resolve_std_cmd() -> str | list[str]:
+    """Use the configured standard also used by the batch, including shell command strings."""
     cmd = (_std() or "").strip()
     if not cmd:
-        return ""
+        local = _wd() / _exe("std")
+        return [str(local.resolve())] if local.is_file() else ""
     p = Path(cmd)
     if p.is_file():
-        return str(p.resolve())
-    # 相对项目根的路径：拼成绝对路径（若存在）
+        return [str(p.resolve())]
+    if cmd == _exe("std") and (_wd() / cmd).is_file():
+        return [str((_wd() / cmd).resolve())]
+    # Historical jobs may store a path relative to the project root.
     try:
         cand = (user_root() / cmd).resolve()
         if cand.is_file():
-            return str(cand)
+            return [str(cand)]
     except Exception:
         pass
     return cmd
@@ -226,6 +237,18 @@ def set_context(work_dir: str, std_cmd: str) -> JobContext:
     # 无活跃 ContextVar 的同步路径（如部分脚本）仍可读到最近一次注入
     _fallback_ctx = ctx
     return ctx
+
+
+@contextmanager
+def job_context(work_dir: Path, std_cmd: str = ""):
+    """Bind a job for this call and restore its caller's context on exit."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    ctx = JobContext(work_dir.resolve(), std_cmd)
+    token = _job_ctx.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _job_ctx.reset(token)
 
 
 def reset_context(token: Token | None = None) -> None:
@@ -244,11 +267,20 @@ def __getattr__(name: str):
 
 
 def _resolve(path: str) -> Path:
-    """相对路径一律落到当前 job 目录，绝对路径原样。"""
+    """Resolve a local job artifact; absolute paths inside this job remain valid."""
+    root = _wd().resolve()
     p = Path(path)
-    if p.is_absolute():
-        return p
-    return _wd() / p
+    if os.name == "nt":
+        is_reserved = getattr(os.path, "isreserved", None)
+        if p.drive and (not p.is_absolute() or p.drive.lower() != root.drive.lower()):
+            raise ValueError("文件路径不属于当前工作目录")
+        for part in p.parts:
+            if part != p.anchor and (":" in part or (is_reserved(part) if is_reserved else Path(part).is_reserved())):
+                raise ValueError("不支持此文件名")
+    target = (root / p).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError("文件路径不属于当前工作目录")
+    return target
 
 
 def _compile_err(label: str, rc: int, out: str, err: str) -> str:

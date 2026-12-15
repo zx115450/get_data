@@ -6,7 +6,7 @@
      加入语料，embedding 后持久化
 
 持久化位置：
-  - data/few_shots_rag_corpus.json  —— 可随仓库分享的种子语料
+  - data/few_shots_rag_corpus.json  —— 安装包的内置模板种子，兼容读取本机旧种子
   - .cache/few_shots_rag_corpus.json —— 本地运行副本（gitignore）
 
 检索方式：把用户题面/范围/标程片段也做 embedding，按余弦相似度召回 Top-K。
@@ -178,7 +178,7 @@ def _load_corpus(skip_template_sync: bool = False) -> dict:
 
     data = _read_corpus_file(_SEED_FILE)
     if data is not None:
-        _save_corpus(data, sync_seed=False)
+        _save_corpus(data)
         return data
 
     data = _init_template_corpus()
@@ -186,22 +186,16 @@ def _load_corpus(skip_template_sync: bool = False) -> dict:
     return data
 
 
-def _save_corpus(data: dict, sync_seed: bool = True) -> None:
-    """保存语料库到本地 .cache；默认同步到 data/ 以便随项目分享。"""
+def _save_corpus(data: dict) -> None:
+    """运行语料（含历史任务、向量、管理操作）只写入本机用户缓存。"""
     payload = json.dumps(data, ensure_ascii=False, indent=2)
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _CORPUS_FILE.write_text(payload, encoding="utf-8")
-    if sync_seed:
-        try:
-            _SEED_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _SEED_FILE.write_text(payload, encoding="utf-8")
-        except OSError:
-            pass
 
 
-def _init_template_corpus() -> dict:
-    """用固定模板初始化语料库（无 embedding）。"""
-    now = _now_iso()
+def _init_template_corpus(*, distribution: bool = False) -> dict:
+    """用固定模板初始化语料；分发版本只取代码常量。"""
+    now = "" if distribution else _now_iso()
     items = []
     for key, content in _TEMPLATE_CONTENT.items():
         items.append(_normalize_item({
@@ -215,7 +209,7 @@ def _init_template_corpus() -> dict:
             "created_at": now,
             "disabled": False,
         }))
-    return {"model": _default_embedding_model(), "items": items}
+    return {"model": "" if distribution else _default_embedding_model(), "items": items}
 
 
 def sync_templates_from_code() -> dict:

@@ -1,0 +1,26 @@
+{
+  "name": "get-data-workbench",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --strictPort",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "npm run typecheck && vite build",
+    "test": "node --test tests/account-smoke.mjs tests/ask-smoke.mjs tests/history-smoke.mjs tests/memories-smoke.mjs tests/new-chat-smoke.mjs tests/plan-stream.mjs tests/run-feed.mjs tests/trace-artifacts.mjs tests/workspace-context.mjs"
+  },
+  "dependencies": {
+    "dompurify": "^3.5.1",
+    "element-plus": "^2.9.0",
+    "katex": "^0.19.1",
+    "marked": "^18.4.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@types/dompurify": "^3.0.5",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "~5.7.3",
+    "vite": "^6.4.0",
+    "vue-tsc": "^2.2.0"
+  }
+}

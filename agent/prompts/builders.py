@@ -8,6 +8,7 @@ from .core import (
     BASE_VAL_RULES,
     CLI_CONTRACT,
     COMMON_CORE,
+    MATERIALS_SCOPE,
     MULTI_TEST,
     PERF,
     RANGE_CONTRACT,
@@ -47,6 +48,10 @@ from .stages import (
     _GEN_INCLUDE_PAIR,
 )
 from .types import _TYPE_MODULES
+
+
+def _assemble(parts: list[str]) -> str:
+    return "\n\n".join([MATERIALS_SCOPE, *parts])
 
 
 def _normalize_problem_types(problem_type: str | list[str] | None) -> list[str]:
@@ -159,19 +164,13 @@ def build_range_prompt() -> str:
 def _range_prompt_cached() -> str:
     from knowledge.few_shots import PROBLEM_TYPE_RANGE_HINT
 
-    return "\n\n".join([
+    return _assemble([
         RANGE_ONLY_CORE,
         TOOLS_RANGE,
         RANGE_CONTRACT,
         PROBLEM_TYPE_RANGE_HINT.strip(),
         "edge_cases 要覆盖最小/最大/典型边界；"
         "仅当 constraints 含 T/t 时才写 edge_Tmax（不要写 edge_T1）；无多测禁止写。",
-        "只允许 write_range 与 finish；不要读文件。"
-        "无已有 range 或判定需重写时：write_range 成功后立刻 finish。"
-        "判定可复用时：禁止 write_range，直接 finish。"
-        "每步最多一次 write_range；ERROR（缺 content / JSON 非法 / 校验失败）则下一轮整份再写，可反复直到成功。"
-        "无已有文件时禁止 finish「无需重写」。",
-        RULES,
     ])
 
 def build_planner_prompt() -> str:
@@ -187,7 +186,7 @@ def build_planner_prompt() -> str:
 def _planner_prompt_cached() -> str:
     from .core import RND_NEXT_API_CARD
 
-    return "\n\n".join([SOURCE_PRIORITY, PLANNER_PROMPT, RND_NEXT_API_CARD, SCALE, MULTI_TEST, PERF])
+    return _assemble([SOURCE_PRIORITY, PLANNER_PROMPT, RND_NEXT_API_CARD, SCALE, MULTI_TEST, PERF])
 
 def _with_type_modules(base_parts: list[str], problem_type: str | list[str] | None = None) -> str:
     """在通用规则后追加题型模块（tree/graph 等）。
@@ -203,7 +202,7 @@ def _with_type_modules(base_parts: list[str], problem_type: str | list[str] | No
         if type_module and typ not in seen:
             parts.append(type_module)
             seen.add(typ)
-    return "\n\n".join(parts)
+    return _assemble(parts)
 
 
 def build_coder_prompt(problem_type: str | list[str] | None = None) -> str:
@@ -240,19 +239,19 @@ def build_coder_rewrite_prompt(
 
 def build_checker_planner_prompt() -> str:
     """返回 Checker Planner 阶段（纯文本）的 System Prompt。"""
-    return CHECKER_PLANNER_PROMPT
+    return _assemble([CHECKER_PLANNER_PROMPT])
 
 
 @lru_cache(maxsize=1)
 def build_checker_coder_prompt() -> str:
     """返回 Checker Coder 阶段（带工具）的 System Prompt。"""
-    return "\n\n".join([WRITE_CONTENT_GATE, CHECKER_CODER_PROMPT])
+    return _assemble([WRITE_CONTENT_GATE, CHECKER_CODER_PROMPT])
 
 
 @lru_cache(maxsize=1)
 def build_reviewer_prompt() -> str:
     """返回 Reviewer Agent 的 System Prompt。"""
-    return "\n\n".join([
+    return _assemble([
         REVIEWER_CORE,
         REVIEWER_TOOLS,
         REVIEWER_WORKFLOW,
@@ -262,7 +261,7 @@ def build_reviewer_prompt() -> str:
 @lru_cache(maxsize=1)
 def build_fixer_prompt() -> str:
     """返回 Fixer Agent 的 System Prompt。"""
-    return "\n\n".join([
+    return _assemble([
         FIXER_CORE,
         FIXER_TOOLS,
         FIXER_WORKFLOW,
@@ -280,7 +279,7 @@ def build_gen_fixer_prompt(
     problem_type 保留调用签名，修复轮不再把整份题型手册贴进来。
     """
     del problem_type
-    return "\n\n".join([
+    return _assemble([
         WRITE_CONTENT_GATE,
         SOURCE_PRIORITY,
         GEN_FIXER_CORE,
@@ -297,7 +296,7 @@ def build_special_coder_prompt(problem_type: str | list[str] | None = None) -> s
 @lru_cache(maxsize=32)
 def _special_coder_prompt_cached(key: tuple[str, ...]) -> str:
     # 通用题型手册包含普通 gen_plan / validator 任务，Special 只保留中立 API 卡。
-    return "\n\n".join([
+    return _assemble([
         WRITE_CONTENT_GATE, SOURCE_PRIORITY, SPECIAL_IMPLEMENTATION_CONTRACT,
         SPECIAL_CODER_PROMPT, RND_NEXT_API_CARD,
     ])
@@ -310,7 +309,7 @@ def build_special_fixer_prompt(problem_type: str | list[str] | None = None) -> s
 
 @lru_cache(maxsize=32)
 def _special_fixer_prompt_cached(key: tuple[str, ...]) -> str:
-    return "\n\n".join([
+    return _assemble([
         WRITE_CONTENT_GATE, SOURCE_PRIORITY, SPECIAL_IMPLEMENTATION_CONTRACT,
         SPECIAL_FIXER_PROMPT, _GEN_API_GATE, RND_NEXT_API_CARD,
     ])

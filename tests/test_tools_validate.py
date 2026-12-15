@@ -45,6 +45,26 @@ def test_unknown_tool():
     assert "ERROR" in out or "未知" in out or "unknown" in out.lower()
 
 
+@pytest.mark.parametrize("raw", ["null", "[]", '"text"', "45", "false"])
+def test_write_range_rejects_non_object_without_replacing_plan(tmp_path, monkeypatch, raw):
+    from agent.tools import context, write
+
+    monkeypatch.setattr(context, "_wd", lambda: tmp_path)
+    original = '{"count":15,"constraints":{"n":[1,10]},"edge_cases":[]}'
+    assert write.write_range(original).startswith("OK")
+    before = (tmp_path / "range.json").read_bytes()
+    assert write.write_range(raw).startswith("ERROR")
+    assert (tmp_path / "range.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("name", ["run_self_check", "finish", "read_file", "write_gen"])
+def test_parse_error_never_reaches_tool(name, monkeypatch):
+    from agent.tools import schema
+
+    monkeypatch.setitem(schema.FUNCTIONS, name, lambda **kw: pytest.fail("invalid call executed"))
+    assert dispatch(name, {"_args_parse_failed": True, "content": "fragment"}).startswith("ERROR")
+
+
 def test_rnd_next_three_arg_numeric_rejected():
     from agent.tools.write import _check_rnd_next_misuse
 

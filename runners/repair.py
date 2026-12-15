@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Literal
 
+from agent import call_chain
 from agent.budget import CodingBudget, coding_budget_scope
 
 RepairAction = Literal["fix", "rewrite", "stop"]
@@ -104,11 +105,17 @@ def execute_repairs(
     verification = initial_verification
     while True:
         on_progress("确认快速自检（仅有效凭证可复用）")
-        check = fast_check(verification)
+        with call_chain.span("job.verify", tier="fast") as check_span:
+            check = fast_check(verification)
+            if not check.startswith("OK"):
+                check_span.set_status_error()
         on_check(check)
         if check.startswith("OK"):
             on_progress("执行交付前完整自检（不复用 fast）")
-            check = full_check()
+            with call_chain.span("job.verify", tier="full") as check_span:
+                check = full_check()
+                if not check.startswith("OK"):
+                    check_span.set_status_error()
             on_check(check)
             if check.startswith("OK"):
                 return ExecutionResult("passed", "完整自检通过", check, policy.repairs, budget.used_calls)
@@ -119,5 +126,5 @@ def execute_repairs(
         if action == "stop":
             return ExecutionResult("failed", "修复总预算耗尽或同一失败反复出现", check, policy.repairs, budget.used_calls)
         on_progress(f"修复 {policy.repairs}/{policy.max_repairs}：{action}，{failure.category}/{failure.artifact}")
-        with coding_budget_scope(budget):
+        with call_chain.span("job.repair", action=action, attempt=policy.repairs), coding_budget_scope(budget):
             verification = repair(action, failure, policy.repairs)

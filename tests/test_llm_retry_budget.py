@@ -61,6 +61,8 @@ def test_retry_on_429_then_success(_reset_usage, monkeypatch):
         with patch.object(llm, "time") as fake_time:
             fake_time.sleep = MagicMock()
             actions = llm.chat([{"role": "user", "content": "x"}], [])
+        kwargs = client.chat.completions.create.call_args.kwargs
+        assert "tools" not in kwargs and "tool_choice" not in kwargs
     assert actions == []
     assert calls["n"] == 3
 

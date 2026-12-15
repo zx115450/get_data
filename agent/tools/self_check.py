@@ -10,7 +10,7 @@ from .context import (
     _exe,
     _load_range_json,
     _memory_limit_mb,
-    _std,
+    _resolve_std_cmd,
     _std_timeout_s,
     _wd,
 )
@@ -300,7 +300,7 @@ def _triple_check(
             return f"FAIL type={typ} seed={seed} property_check: {prop}", "", ""
     # 直接调 safe_run 以便用 std_timeout（run_std 会再读 range，此处统一）
     rc, out, err = safe_run(
-        _std(), stdin=gen_out, timeout=std_timeout, memory_limit_mb=mem_mb
+        _resolve_std_cmd(), stdin=gen_out, timeout=std_timeout, memory_limit_mb=mem_mb
     )
     if rc != 0:
         if rc == 124:
@@ -591,9 +591,9 @@ def _run_self_check_impl(
         _append_min_tier_random_stress(checks, count, seeds_per_index=2)
         if has_special:
             checks.append(("special_samples", 2500, 0, None))
-        for name in multi_hints:
+        for offset, name in enumerate(multi_hints):
             if name in edge_cases:
-                checks.append((name, 4000 + hash(name) % 100, 0, None))
+                checks.append((name, 4000 + offset, 0, None))
     elif fast_mode:
         mid_index = max(1, count // 2)
         for i, typ in enumerate(edge_cases):
@@ -606,9 +606,9 @@ def _run_self_check_impl(
         )
         if has_special:
             checks.append(("special_samples", 2500, mid_index, None))
-        for name in multi_hints:
+        for offset, name in enumerate(multi_hints):
             if name in edge_cases:
-                checks.append((name, 4000 + hash(name) % 100, mid_index, None))
+                checks.append((name, 4000 + offset, mid_index, None))
     else:
         # 完整模式：与批量生成同一调度，成功则写入 out/ 供后续复用
         out_dir = _wd() / "out"
@@ -639,9 +639,9 @@ def _run_self_check_impl(
         )
         if not has_max_case:
             checks.append(("random", 10000 + len(edge_cases), max_idx, None))
-        for name in multi_hints:
+        for offset, name in enumerate(multi_hints):
             if name in edge_cases:
-                checks.append((name, 11000 + hash(name) % 100, max_idx, None))
+                checks.append((name, 11000 + offset, max_idx, None))
         # 小档多 seed 补充压测（不落盘）：降低「调度未抽到极短 n」漏网
         _append_min_tier_random_stress(
             checks, count, seeds_per_index=_MIN_TIER_STRESS_SEEDS_FULL,

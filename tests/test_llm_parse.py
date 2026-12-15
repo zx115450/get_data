@@ -19,12 +19,15 @@ class TestParseToolArguments:
             "path": "a.cpp",
         }
 
-    def test_empty(self):
-        assert parse_tool_arguments("") == {}
-        assert parse_tool_arguments("   ") == {}
+    def test_no_arguments_uses_empty_object(self):
+        assert parse_tool_arguments("{}") == {}
 
-    def test_json_string_as_content(self):
-        assert parse_tool_arguments('"just a string"') == {"content": "just a string"}
+    @pytest.mark.parametrize("raw", [
+        "", "   ", '"just a string"', "null", "false", "7", "[]", '["content"]',
+        '{"seed":NaN}', '{"time":Infinity}', "{'seed':1}", '{"seed":1,}',
+    ])
+    def test_invalid_arguments_are_marked_for_rejection(self, raw):
+        assert parse_tool_arguments(raw)["_args_parse_failed"] is True
 
     @pytest.mark.parametrize(
         "raw,expect_substr",
@@ -36,6 +39,7 @@ class TestParseToolArguments:
     )
     def test_truncated_json_recovers_content(self, raw, expect_substr):
         args = parse_tool_arguments(raw)
+        assert args["_args_parse_failed"] is True
         assert args.get("_args_recovered") is True
         assert expect_substr in (args.get("content") or "")
 
@@ -48,6 +52,7 @@ class TestParseToolArguments:
     def test_raw_cpp_without_json(self):
         raw = "#include <bits/stdc++.h>\nint main(){registerGen(argc,argv,1);}"
         args = parse_tool_arguments(raw)
+        assert args["_args_parse_failed"] is True
         assert args.get("_args_recovered") is True
         assert "registerGen" in args["content"]
 

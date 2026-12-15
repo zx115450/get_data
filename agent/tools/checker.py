@@ -1,5 +1,6 @@
 """Checker / SPJ 相关工具。"""
-import shutil
+import tempfile
+from pathlib import Path
 
 from sandbox.run import safe_run
 from pipeline.gen_data import DEFAULT_REGULAR_COUNT
@@ -19,16 +20,6 @@ from .context import (
     _wd,
 )
 from .run import _run_gen_raw, _run_std_raw
-
-def _invalidate_checker_exe() -> None:
-    """删除 checker 可执行文件，避免编译失败后仍跑旧模板/旧二进制。"""
-    exe = _wd() / _exe("checker")
-    try:
-        if exe.exists():
-            exe.unlink()
-    except OSError:
-        pass
-
 
 def _checker_exe_stale_or_placeholder() -> str | None:
     """若 checker 源码与 exe 不一致或仍是未替换模板，返回 SYSTEM 原因；否则 None。"""
@@ -70,11 +61,8 @@ def write_checker(content: str) -> str:
         )
     if "registerTestlibCmd" not in content and "testlib.h" not in content:
         return "ERROR: checker.cpp 必须 #include \"testlib.h\" 并调用 registerTestlibCmd(...)"
-    (_wd() / "checker.cpp").write_text(content, encoding="utf-8")
-    rc, out, err = _compile_cpp("checker.cpp", "checker", timeout=60)
+    rc, out, err = _compile_cpp("checker.cpp", "checker", content=content, timeout=60)
     if rc != 0:
-        # 编译失败时清掉旧 exe，防止自检误跑模板/上一版并报假 PE/LOGIC
-        _invalidate_checker_exe()
         return _compile_err("checker.cpp", rc, out, err)
     return f"OK: wrote & compiled checker ({len(content)} chars)"
 
@@ -93,14 +81,12 @@ def use_builtin_checker(name: str) -> str:
     src = CHECKER_SRC_DIR / f"{name}.cpp"
     if not src.exists():
         return f"ERROR: 缺少内置 checker 源码 {src}"
-    dst_src = _wd() / "checker.cpp"
-    shutil.copyfile(src, dst_src)
     # 在源码顶部标注来源，方便打包识别
     note = f"// builtin checker: {name} (from sandbox/checker/{name}.cpp)\n"
-    body = dst_src.read_text(encoding="utf-8")
+    body = src.read_text(encoding="utf-8")
     if not body.lstrip().startswith("// builtin checker:"):
-        dst_src.write_text(note + body, encoding="utf-8")
-    rc, out, err = _compile_cpp("checker.cpp", "checker", timeout=60)
+        body = note + body
+    rc, out, err = _compile_cpp("checker.cpp", "checker", content=body, timeout=60)
     if rc != 0:
         return _compile_err(f"builtin checker {name}", rc, out, err)
     return f"OK: installed builtin checker {name} -> checker"
@@ -121,13 +107,11 @@ def use_checker_template(name: str) -> str:
     src = CHECKER_TEMPLATE_DIR / f"{name}.cpp"
     if not src.exists():
         return f"ERROR: 缺少 checker 模板源码 {src}"
-    dst = _wd() / "checker.cpp"
-    shutil.copyfile(src, dst)
-    rc, out, err = _compile_cpp("checker.cpp", "checker", timeout=60)
+    content = src.read_text(encoding="utf-8")
+    rc, out, err = _compile_cpp("checker.cpp", "checker", content=content, timeout=60)
     if rc != 0:
-        _invalidate_checker_exe()
         return _compile_err(f"checker template {name}", rc, out, err)
-    return f"OK: installed checker template {name} -> checker.cpp ({len(src.read_text(encoding='utf-8'))} chars)"
+    return f"OK: installed checker template {name} -> checker.cpp ({len(content)} chars)"
 
 
 def run_checker(input_text: str, output_text: str, answer_text: str) -> str:
@@ -140,24 +124,19 @@ def run_checker(input_text: str, output_text: str, answer_text: str) -> str:
     if not exe.exists():
         return "ERROR: checker 未编译，请先 write_checker 或 use_builtin_checker / use_checker_template"
 
-    inf = _wd() / "_checker_run_inf.txt"
-    ouf = _wd() / "_checker_run_ouf.txt"
-    ans = _wd() / "_checker_run_ans.txt"
-    try:
+    with tempfile.TemporaryDirectory(prefix=".checker-", dir=_wd()) as directory:
+        inf, ouf, ans = (Path(directory) / name for name in ("input", "output", "answer"))
         inf.write_text(input_text, encoding="utf-8")
         ouf.write_text(output_text, encoding="utf-8")
         ans.write_text(answer_text, encoding="utf-8")
 
         # 绝对路径，避免 cwd/相对路径导致 testlib 报 Output file not found
-        cmd = (
-            f'"{exe.resolve()}" '
-            f'"{inf.resolve()}" "{ouf.resolve()}" "{ans.resolve()}"'
-        )
+        cmd = [str(path.resolve()) for path in (exe, inf, ouf, ans)]
         rc, out, err = safe_run(cmd, timeout=CHECKER_TIMEOUT_S, cwd=str(_wd()))
         out_s = (out or "").strip()
         err_s = (err or "").strip()
         # safe_run 超时常见：rc 非 0 且 stderr/stdout 含 TIMEOUT
-        timed_out = (
+        timed_out = rc == 124 or rc != 0 and (
             "TIMEOUT" in (out or "").upper()
             or "TIMEOUT" in (err or "").upper()
             or "超时" in (err or "")
@@ -175,12 +154,6 @@ def run_checker(input_text: str, output_text: str, answer_text: str) -> str:
             f"stdout: {out_s[:500]}{'...' if len(out_s) > 500 else ''}\n"
             f"stderr: {err_s[:1500]}{'...' if len(err_s) > 1500 else ''}"
         )
-    finally:
-        for p in (inf, ouf, ans):
-            try:
-                p.unlink(missing_ok=True)
-            except Exception:
-                pass
 
 
 def _checker_fail_kind(text: str) -> str:
