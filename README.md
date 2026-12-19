@@ -416,8 +416,11 @@ get_data/
 │                        # 例：docs/llm-agent-pipeline.md（大模型流水线与分支策略）
 ├── tests/               # pytest
 ├── scripts/             # bootstrap_env.py 一键初始化
+├── migrations/          # Web 库 Alembic 迁移
+├── shots/               # 题型 few-shot 文本
+├── packaging/           # Windows 安装包脚本
 ├── data/                # RAG 语料等共享数据
-├── problems/            # 本地题库工作区
+├── problems/example/    # CLI 冒烟用示例题（其余 problems/ 仅本地）
 ├── jobs/                # 运行时任务目录（勿提交密钥与大体量产物）
 ├── .cache/              # 本地缓存（已 gitignore）
 ├── main.py              # CLI（必须带子命令）
@@ -520,7 +523,7 @@ pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple --no-build-i
 
 请打包 / 分享这些：
 
-- `agent/`、`server/`、`runners/`、`pipeline/`、`storage/`、`knowledge/`、`frontend/`、`utils/`、`config/`、`sandbox/`（含 `testlib.h`、`generator.h`、内置 checker 源码）、`data/`、`docs/`、`tests/`、`scripts/`
+- `agent/`、`server/`、`runners/`、`pipeline/`、`storage/`、`knowledge/`、`frontend/`、`utils/`、`config/`、`sandbox/`（含 `testlib.h`、`generator.h`、内置 checker 源码）、`data/`、`docs/`、`tests/`、`scripts/`、`migrations/`、`shots/`、`packaging/`、`problems/example/`
 - `main.py`、`pyproject.toml`、`requirements.txt`、`.env.example`、`.gitignore`、`README.md`、`setup.py`（或 `scripts/bootstrap_env.py`）、`setup.bat`
 
 其中 **`data/few_shots_rag_corpus.json`** 是 RAG few-shot 语料（含历史优质范例与向量）。  
